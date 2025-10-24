@@ -1,4 +1,6 @@
-baseURL = 'http://localhost:8000/'
+# BaseURL is set dynamically from WEBSITE_URL environment variable
+# Fallback to localhost if not set
+baseURL = '/'
 languageCode = 'en-us'
 title = 'My Recipe Collection'
 theme = 'dream'

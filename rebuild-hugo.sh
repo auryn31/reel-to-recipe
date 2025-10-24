@@ -9,7 +9,17 @@ rm -rf public/*
 rm -rf resources/_gen/*  # Hugo's resource cache
 
 echo "🔨 Rebuilding Hugo site..."
-hugo --gc --minify
+
+# Get WEBSITE_URL from .env if it exists
+if [ -f "../.env" ]; then
+    WEBSITE_URL=$(grep "^WEBSITE_URL=" ../.env | cut -d'=' -f2)
+fi
+
+# Default to localhost if not set
+WEBSITE_URL=${WEBSITE_URL:-http://localhost:8000}
+
+echo "Using baseURL: $WEBSITE_URL"
+hugo --gc --minify --baseURL "$WEBSITE_URL"
 
 echo ""
 echo "✅ Hugo site rebuilt successfully!"

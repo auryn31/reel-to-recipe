@@ -48,9 +48,9 @@ WORKDIR /app
 # Copy application code
 COPY . .
 
-# Build Hugo site initially
+# Build Hugo site initially (will be rebuilt at runtime with correct baseURL)
 WORKDIR /app/frontend
-RUN hugo --gc --minify
+RUN hugo --gc --minify --baseURL "/"
 
 # Return to app directory
 WORKDIR /app

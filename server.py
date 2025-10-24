@@ -255,9 +255,13 @@ def build_hugo(clean: bool = False):
                 import shutil
                 shutil.rmtree(resources_dir)
 
-        logger.info("Building Hugo site...")
+        logger.info(f"Building Hugo site with baseURL: {WEBSITE_URL}")
+
+        # Build Hugo command with baseURL from environment
+        hugo_cmd = ["hugo", "--gc", "--minify", "--baseURL", WEBSITE_URL]
+
         result = subprocess.run(
-            ["hugo", "--gc", "--minify"],
+            hugo_cmd,
             cwd=str(HUGO_SITE_PATH),
             capture_output=True,
             text=True,
