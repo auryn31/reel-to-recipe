@@ -1,0 +1,32 @@
+{{ define "main" }}
+<div class="recipe-grid">
+  {{ range (where .Site.RegularPages "Section" "recipes") }}
+    {{ partial "recipe-card.html" . }}
+  {{ end }}
+</div>
+
+<style>
+body {
+  background: #fff;
+  margin: 0;
+  padding: 0;
+}
+
+.recipe-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  border: 3px solid #000;
+  border-left: 0;
+  border-top: 0;
+}
+
+@media (max-width: 640px) {
+  .recipe-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>
+{{ end }}

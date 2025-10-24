@@ -1,0 +1,116 @@
+{{ define "main" }}
+<div class="container">
+  <div class="section-header">
+    <h1>{{ .Title }}</h1>
+    <p>{{ .Content }}</p>
+  </div>
+
+  <div class="recipe-grid">
+    {{ range .Pages }}
+      {{ partial "recipe-card.html" . }}
+    {{ end }}
+  </div>
+</div>
+
+<style>
+/* Mobile-first base styles - Light mode default */
+.container {
+  margin: 0;
+  padding: 1rem;
+  background: #fff;
+}
+
+.section-header {
+  text-align: left;
+  margin-bottom: 1.5rem;
+  padding-bottom: 1rem;
+  border-bottom: 2px solid #000;
+}
+
+.section-header h1 {
+  font-size: 1.75rem;
+  margin: 0;
+  color: #000;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: -0.02em;
+}
+
+.section-header p {
+  color: #000;
+  margin-top: 0.5rem;
+  text-transform: uppercase;
+  font-size: 0.75rem;
+  letter-spacing: 0.05em;
+}
+
+.recipe-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0;
+  border: 2px solid #000;
+  border-bottom: 0;
+}
+
+/* Dark mode styles */
+.dark .container {
+  background: #000;
+}
+
+.dark .section-header {
+  border-bottom-color: #fff;
+}
+
+.dark .section-header h1 {
+  color: #fff;
+}
+
+.dark .section-header p {
+  color: #fff;
+}
+
+.dark .recipe-grid {
+  border-color: #fff;
+}
+
+/* Tablet and larger */
+@media (min-width: 640px) {
+  .recipe-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (min-width: 768px) {
+  .container {
+    padding: 2rem;
+  }
+
+  .section-header {
+    margin-bottom: 2rem;
+  }
+
+  .section-header h1 {
+    font-size: 2.5rem;
+  }
+
+  .section-header p {
+    font-size: 0.875rem;
+  }
+}
+
+@media (min-width: 1024px) {
+  .container {
+    max-width: 1400px;
+    margin: 0 auto;
+  }
+
+  .section-header h1 {
+    font-size: 3rem;
+  }
+
+  .recipe-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+</style>
+{{ end }}

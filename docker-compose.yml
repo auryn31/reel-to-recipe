@@ -1,0 +1,62 @@
+version: '3.8'
+
+services:
+  recipe-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: recipe-server
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # OpenAI API
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+
+      # Telegram Bot
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_WHITELIST=${TELEGRAM_WHITELIST}
+
+      # Server Configuration
+      - WEBSITE_URL=${WEBSITE_URL:-http://localhost:8000}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - WEBSITE_PASSWORD=${WEBSITE_PASSWORD}
+      - SECRET_KEY=${SECRET_KEY}
+
+      # Hugo site path (internal to container)
+      - HUGO_SITE_PATH=/app/frontend
+
+    volumes:
+      # Persist all Hugo content (recipes, pages, etc.)
+      - hugo-content:/app/frontend/content
+
+      # Persist images
+      - hugo-images:/app/frontend/static/images
+
+      # Persist Hugo public output
+      - hugo-public:/app/frontend/public
+
+      # Persist video files in tmp directory
+      - recipe-videos:/app/tmp
+
+      # Persist logs
+      - recipe-logs:/app/logs
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  hugo-content:
+    driver: local
+  hugo-images:
+    driver: local
+  hugo-public:
+    driver: local
+  recipe-videos:
+    driver: local
+  recipe-logs:
+    driver: local

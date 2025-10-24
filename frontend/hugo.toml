@@ -1,0 +1,56 @@
+baseURL = 'http://localhost:8000/'
+languageCode = 'en-us'
+title = 'My Recipe Collection'
+theme = 'dream'
+
+# Enable emoji support
+enableEmoji = true
+
+[params]
+  description = "A collection of delicious recipes from Instagram"
+  author = "Your Name"
+  headerTitle = "Recipe Collection"
+
+  # Theme configuration
+  lightTheme = "light"
+  darkTheme = "forest"
+
+  # Recipe-specific parameters
+  showCookingTime = true
+  showDifficulty = true
+  showServings = true
+
+[menu]
+  [[menu.main]]
+    name = "Home"
+    url = "/"
+    weight = 1
+
+  [[menu.main]]
+    name = "Recipes"
+    url = "/recipes/"
+    weight = 2
+
+  [[menu.main]]
+    name = "Tags"
+    url = "/tags/"
+    weight = 3
+
+[taxonomies]
+  tag = "tags"
+  difficulty = "difficulty"
+  category = "categories"
+
+# Markdown settings
+[markup]
+  [markup.goldmark]
+    [markup.goldmark.renderer]
+      unsafe = true  # Allow HTML in markdown
+  [markup.highlight]
+    style = "monokai"
+    lineNos = false
+
+# Output formats for RSS and JSON
+[outputs]
+  home = ["HTML", "RSS", "JSON"]
+  section = ["HTML", "RSS"]

@@ -1,0 +1,85 @@
+{{ define "main" }}
+<div class="container">
+  <div class="section-header">
+    <h1>All Tags</h1>
+    <p>Browse recipes by tag</p>
+  </div>
+
+  <div class="tags-cloud">
+    {{ range $name, $taxonomy := .Site.Taxonomies.tags }}
+      <a href="{{ "/tags/" | relLangURL }}{{ $name | urlize }}" class="tag-item">
+        <span class="tag-name">#{{ $name }}</span>
+        <span class="tag-count">{{ .Count }}</span>
+      </a>
+    {{ end }}
+  </div>
+</div>
+
+<style>
+.container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 2rem;
+}
+
+.section-header {
+  text-align: center;
+  margin-bottom: 3rem;
+}
+
+.section-header h1 {
+  font-size: 2.5rem;
+  margin-bottom: 1rem;
+  color: #333;
+}
+
+.tags-cloud {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  justify-content: center;
+  max-width: 900px;
+  margin: 0 auto;
+}
+
+.tag-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 1.5rem;
+  background: white;
+  border: 2px solid #667eea;
+  border-radius: 25px;
+  text-decoration: none;
+  color: #667eea;
+  font-weight: 600;
+  transition: all 0.2s;
+}
+
+.tag-item:hover {
+  background: #667eea;
+  color: white;
+  transform: translateY(-2px);
+  box-shadow: 0 4px 12px rgba(102, 126, 234, 0.3);
+}
+
+.tag-name {
+  font-size: 1rem;
+}
+
+.tag-count {
+  background: #f0f4ff;
+  color: #667eea;
+  padding: 0.25rem 0.5rem;
+  border-radius: 12px;
+  font-size: 0.875rem;
+  min-width: 24px;
+  text-align: center;
+}
+
+.tag-item:hover .tag-count {
+  background: rgba(255, 255, 255, 0.2);
+  color: white;
+}
+</style>
+{{ end }}

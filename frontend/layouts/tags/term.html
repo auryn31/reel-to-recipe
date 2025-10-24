@@ -1,0 +1,76 @@
+{{ define "main" }}
+<div class="container">
+  <div class="section-header">
+    <h1>Recipes tagged: #{{ .Title }}</h1>
+    <p>{{ .Pages | len }} recipe{{ if ne (.Pages | len) 1 }}s{{ end }}</p>
+  </div>
+
+  <div class="recipe-grid">
+    {{ range .Pages }}
+      {{ partial "recipe-card.html" . }}
+    {{ end }}
+  </div>
+
+  <div class="back-link">
+    <a href="/tags/">← View all tags</a>
+  </div>
+</div>
+
+<style>
+.container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 2rem;
+}
+
+.section-header {
+  text-align: center;
+  margin-bottom: 3rem;
+}
+
+.section-header h1 {
+  font-size: 2.5rem;
+  margin-bottom: 1rem;
+  color: #333;
+}
+
+.section-header p {
+  font-size: 1.2rem;
+  color: #666;
+}
+
+.recipe-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 2rem;
+  margin-bottom: 3rem;
+}
+
+.back-link {
+  text-align: center;
+  margin-top: 3rem;
+}
+
+.back-link a {
+  display: inline-block;
+  padding: 0.75rem 1.5rem;
+  background: #667eea;
+  color: white;
+  text-decoration: none;
+  border-radius: 8px;
+  font-weight: 600;
+  transition: transform 0.2s;
+}
+
+.back-link a:hover {
+  transform: translateY(-2px);
+  background: #5568d3;
+}
+
+@media (max-width: 768px) {
+  .recipe-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>
+{{ end }}

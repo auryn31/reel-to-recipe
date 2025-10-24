@@ -1,0 +1,13 @@
+yt-dlp>=2024.0.0
+openai>=1.0.0
+ffmpeg-python>=0.2.0
+python-dotenv>=1.0.0
+requests>=2.31.0
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.0.0
+python-multipart>=0.0.6
+pyjwt>=2.8.0
+python-telegram-bot>=20.0
+slowapi>=0.1.9
+tenacity>=8.2.0
