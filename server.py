@@ -230,9 +230,31 @@ class PasswordProtectionMiddleware(BaseHTTPMiddleware):
             return RedirectResponse(url="/login", status_code=303)
 
 
-def build_hugo():
-    """Build the Hugo site."""
+def build_hugo(clean: bool = False):
+    """
+    Build the Hugo site.
+
+    Args:
+        clean: If True, delete old generated files before rebuilding
+    """
     try:
+        # Clean old generated files if requested
+        if clean:
+            logger.info("Cleaning old Hugo generated files...")
+            public_dir = HUGO_SITE_PATH / "public"
+            resources_dir = HUGO_SITE_PATH / "resources" / "_gen"
+
+            # Remove public directory contents
+            if public_dir.exists():
+                import shutil
+                shutil.rmtree(public_dir)
+                public_dir.mkdir(parents=True, exist_ok=True)
+
+            # Remove Hugo resource cache
+            if resources_dir.exists():
+                import shutil
+                shutil.rmtree(resources_dir)
+
         logger.info("Building Hugo site...")
         result = subprocess.run(
             ["hugo", "--gc", "--minify"],
@@ -328,14 +350,21 @@ async def read_root():
 
 
 @app.post("/api/rebuild")
-async def rebuild_site():
-    """Manually trigger a Hugo rebuild."""
-    success = build_hugo()
+async def rebuild_site(clean: bool = True):
+    """
+    Manually trigger a Hugo rebuild.
+
+    Args:
+        clean: If True (default), remove old generated files before rebuilding.
+               This ensures deleted recipes don't remain on the site.
+    """
+    success = build_hugo(clean=clean)
 
     if success:
         return {
             "success": True,
-            "message": "Hugo site rebuilt successfully"
+            "message": "Hugo site rebuilt successfully",
+            "clean_rebuild": clean
         }
     else:
         raise HTTPException(
