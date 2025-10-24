@@ -392,11 +392,19 @@ def main():
         print("⚠️  No Telegram bot token configured")
         print("   Set TELEGRAM_BOT_TOKEN in .env to enable recipe processing\n")
 
+    # Enable reload only in development
+    is_development = ENVIRONMENT == "development"
+
+    if is_development:
+        print("🔧 Running in DEVELOPMENT mode (auto-reload enabled)")
+    else:
+        print("🚀 Running in PRODUCTION mode (auto-reload disabled)")
+
     uvicorn.run(
         "server:app",
         host="0.0.0.0",
         port=8000,
-        reload=True,
+        reload=is_development,  # Auto-reload only in development
         log_level="info"
     )
 
