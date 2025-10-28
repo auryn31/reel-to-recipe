@@ -2,7 +2,15 @@
   <a href="{{ .Permalink }}" class="card-link">
     {{ if .Params.image }}
     <div class="card-image">
-      <img src="{{ .Params.image }}" alt="{{ .Title }}" loading="lazy">
+      <img
+        src="{{ .Params.image }}"
+        alt="{{ .Title }}"
+        loading="lazy"
+        data-retry-count="0"
+        data-max-retries="3"
+        data-original-src="{{ .Params.image }}"
+        onerror="handleImageError(this)"
+        class="recipe-image">
       <div class="card-overlay">
         <h2 class="card-title">{{ .Title }}</h2>
         <div class="card-button">VIEW RECIPE →</div>
@@ -19,6 +27,41 @@
     {{ end }}
   </a>
 </article>
+
+<script>
+// Image error handling with exponential backoff retry
+function handleImageError(img) {
+  const retryCount = parseInt(img.getAttribute('data-retry-count')) || 0;
+  const maxRetries = parseInt(img.getAttribute('data-max-retries')) || 3;
+  const originalSrc = img.getAttribute('data-original-src');
+
+  if (retryCount < maxRetries) {
+    // Exponential backoff: 1s, 2s, 4s
+    const delay = Math.pow(2, retryCount) * 1000;
+
+    console.log(`Image load failed, retry ${retryCount + 1}/${maxRetries} in ${delay}ms: ${originalSrc}`);
+
+    // Increment retry count
+    img.setAttribute('data-retry-count', retryCount + 1);
+
+    // Retry after delay with cache-busting parameter
+    setTimeout(function() {
+      const cacheBuster = '?retry=' + Date.now();
+      img.src = originalSrc + cacheBuster;
+    }, delay);
+  } else {
+    // All retries failed, replace with placeholder
+    console.error(`Image load failed after ${maxRetries} retries: ${originalSrc}`);
+
+    // Replace image container with placeholder
+    const cardImage = img.closest('.card-image');
+    if (cardImage) {
+      cardImage.classList.add('card-image-placeholder');
+      cardImage.innerHTML = '<span>🥦</span>' + cardImage.querySelector('.card-overlay').outerHTML;
+    }
+  }
+}
+</script>
 
 <style>
 /* Instagram-style brutalist card */

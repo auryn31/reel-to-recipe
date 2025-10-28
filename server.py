@@ -230,6 +230,25 @@ class PasswordProtectionMiddleware(BaseHTTPMiddleware):
             return RedirectResponse(url="/login", status_code=303)
 
 
+class CacheControlMiddleware(BaseHTTPMiddleware):
+    """Middleware to add cache-control headers to static files."""
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+
+        # Add cache headers for static assets (images, CSS, JS)
+        path = request.url.path
+        if path.startswith('/images/') or path.endswith(('.css', '.js', '.woff', '.woff2', '.webp', '.jpg', '.jpeg', '.png', '.gif', '.svg')):
+            # Images and static assets - cache for 1 year (immutable)
+            # Since we use unique filenames (recipe_id.webp), safe to cache forever
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        elif path.endswith('.html') or path == '/':
+            # HTML pages - cache but revalidate
+            response.headers['Cache-Control'] = 'public, max-age=3600, must-revalidate'
+
+        return response
+
+
 def build_hugo(clean: bool = False):
     """
     Build the Hugo site.
@@ -396,6 +415,10 @@ if WEBSITE_PASSWORD:
     app.add_middleware(PasswordProtectionMiddleware)
     logger.info("Password protection enabled")
 
+# Add cache control middleware for static files
+app.add_middleware(CacheControlMiddleware)
+logger.info("Cache control middleware enabled (1 year cache for images)")
+
 # Mount static files (Hugo public directory)
 # This must be last to avoid overriding API routes
 if HUGO_PUBLIC_PATH.exists():
@@ -429,17 +452,25 @@ def main():
     is_development = ENVIRONMENT == "development"
 
     if is_development:
-        print("🔧 Running in DEVELOPMENT mode (auto-reload enabled)")
+        print("🔧 Running in DEVELOPMENT mode (auto-reload enabled, single worker)")
     else:
-        print("🚀 Running in PRODUCTION mode (auto-reload disabled)")
+        print("🚀 Running in PRODUCTION mode (4 workers for better concurrency)")
 
-    uvicorn.run(
-        "server:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=is_development,  # Auto-reload only in development
-        log_level="info"
-    )
+    # Configure uvicorn with multiple workers in production
+    # Note: workers parameter cannot be used with reload=True
+    uvicorn_config = {
+        "app": "server:app",
+        "host": "0.0.0.0",
+        "port": 8000,
+        "log_level": "info"
+    }
+
+    if is_development:
+        uvicorn_config["reload"] = True
+    else:
+        uvicorn_config["workers"] = 4  # Multiple workers for handling concurrent image requests
+
+    uvicorn.run(**uvicorn_config)
 
 
 if __name__ == "__main__":

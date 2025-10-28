@@ -8,6 +8,8 @@ import re
 import requests
 from urllib.parse import urlparse
 import logging
+from PIL import Image
+from io import BytesIO
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -51,13 +53,20 @@ class HugoGenerator:
         sanitized = sanitized[:100]
         return sanitized
 
-    def download_image(self, url: str, recipe_id: str) -> Optional[str]:
+    def download_image(self, url: str, recipe_id: str, max_width: int = 800, quality: int = 85) -> Optional[str]:
         """
-        Download image from URL and save to Hugo static/images directory.
+        Download image from URL, optimize it, and save to Hugo static/images directory.
+
+        Optimization includes:
+        - Resize to max_width while maintaining aspect ratio
+        - Convert to WebP format for better compression
+        - Compress at specified quality level
 
         Args:
             url: Image URL
             recipe_id: Unique identifier for the recipe (used in filename)
+            max_width: Maximum width in pixels (default: 800)
+            quality: WebP quality 1-100 (default: 85)
 
         Returns:
             Relative path to the downloaded image, or None if download failed
@@ -70,26 +79,45 @@ class HugoGenerator:
             response = requests.get(url, timeout=10)
             response.raise_for_status()
 
-            # Get file extension from URL or default to jpg
-            parsed_url = urlparse(url)
-            path = parsed_url.path
-            ext = Path(path).suffix or '.jpg'
+            # Open image with Pillow
+            img = Image.open(BytesIO(response.content))
+            original_size = img.size
 
-            # Create filename
-            image_filename = f"{recipe_id}{ext}"
+            # Convert RGBA to RGB if necessary (WebP supports RGBA but some images need conversion)
+            if img.mode in ('RGBA', 'LA', 'P'):
+                # Create white background
+                background = Image.new('RGB', img.size, (255, 255, 255))
+                if img.mode == 'P':
+                    img = img.convert('RGBA')
+                background.paste(img, mask=img.split()[-1] if img.mode in ('RGBA', 'LA') else None)
+                img = background
+            elif img.mode != 'RGB':
+                img = img.convert('RGB')
+
+            # Resize if image width exceeds max_width
+            if img.width > max_width:
+                # Calculate new height to maintain aspect ratio
+                ratio = max_width / img.width
+                new_height = int(img.height * ratio)
+                img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+                logger.info(f"  Resized from {original_size[0]}x{original_size[1]} to {max_width}x{new_height}")
+
+            # Create WebP filename
+            image_filename = f"{recipe_id}.webp"
             image_path = self.images_path / image_filename
 
-            # Save image
-            with open(image_path, 'wb') as f:
-                f.write(response.content)
+            # Save as WebP with compression
+            img.save(image_path, 'WebP', quality=quality, method=6)
 
-            logger.info(f"✓ Image saved: {image_filename}")
+            # Get file size for logging
+            file_size_kb = image_path.stat().st_size / 1024
+            logger.info(f"✓ Image optimized and saved: {image_filename} ({file_size_kb:.1f} KB)")
 
             # Return relative path for Hugo (from static folder)
             return f"/images/{image_filename}"
 
         except Exception as e:
-            logger.warning(f"Failed to download image: {e}")
+            logger.warning(f"Failed to download/optimize image: {e}")
             return None
 
     def format_ingredients(self, ingredients: list) -> str:

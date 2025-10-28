@@ -1,9 +1,30 @@
 {{ define "main" }}
 <div class="recipe-grid">
-  {{ range (where .Site.RegularPages "Section" "recipes") }}
+  {{ $paginator := .Paginate (where .Site.RegularPages "Section" "recipes") 12 }}
+  {{ range $paginator.Pages }}
     {{ partial "recipe-card.html" . }}
   {{ end }}
 </div>
+
+{{ if gt $paginator.TotalPages 1 }}
+<nav class="pagination">
+  {{ if $paginator.HasPrev }}
+    <a href="{{ $paginator.Prev.URL }}" class="pagination-link pagination-prev">← PREVIOUS</a>
+  {{ else }}
+    <span class="pagination-link pagination-disabled">← PREVIOUS</span>
+  {{ end }}
+
+  <span class="pagination-info">
+    PAGE {{ $paginator.PageNumber }} OF {{ $paginator.TotalPages }}
+  </span>
+
+  {{ if $paginator.HasNext }}
+    <a href="{{ $paginator.Next.URL }}" class="pagination-link pagination-next">NEXT →</a>
+  {{ else }}
+    <span class="pagination-link pagination-disabled">NEXT →</span>
+  {{ end }}
+</nav>
+{{ end }}
 
 <style>
 body {
@@ -26,6 +47,76 @@ body {
 @media (max-width: 640px) {
   .recipe-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Pagination styling - brutalist design */
+.pagination {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 2rem;
+  padding: 3rem 2rem;
+  margin: 0;
+  background: #fff;
+  border: 3px solid #000;
+  border-top: 0;
+  border-left: 0;
+  border-right: 0;
+}
+
+.pagination-link {
+  display: inline-block;
+  padding: 1rem 2rem;
+  background: #fff;
+  color: #000;
+  text-decoration: none;
+  font-size: 0.8rem;
+  font-weight: 900;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  border: 3px solid #000;
+  transition: all 0.3s ease;
+}
+
+.pagination-link:hover {
+  background: #000;
+  color: #fff;
+  transform: translateY(-2px);
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.3);
+}
+
+.pagination-disabled {
+  background: #f0f0f0;
+  color: #999;
+  border-color: #ccc;
+  cursor: not-allowed;
+}
+
+.pagination-disabled:hover {
+  background: #f0f0f0;
+  color: #999;
+  transform: none;
+  box-shadow: none;
+}
+
+.pagination-info {
+  font-size: 0.9rem;
+  font-weight: 900;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #000;
+}
+
+@media (max-width: 640px) {
+  .pagination {
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .pagination-link {
+    width: 100%;
+    text-align: center;
   }
 }
 </style>
