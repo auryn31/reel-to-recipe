@@ -373,13 +373,15 @@ async def read_root():
 
 
 @app.post("/api/rebuild")
-async def rebuild_site(clean: bool = True):
+async def rebuild_site(clean: bool = False):
     """
     Manually trigger a Hugo rebuild.
 
     Args:
-        clean: If True (default), remove old generated files before rebuilding.
+        clean: If True, remove old generated files before rebuilding.
                This ensures deleted recipes don't remain on the site.
+               Default is False to avoid "[Errno 16] Device or resource busy" error
+               when server is serving files from the public directory.
     """
     success = build_hugo(clean=clean)
 
