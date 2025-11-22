@@ -9,6 +9,11 @@ services:
     restart: unless-stopped
     ports:
       - "8000:8000"
+    logging:
+      driver: "json-file"
+      options: 
+        max-size: "10m"
+        max-file: "2"
     environment:
       # OpenAI API
       - OPENAI_API_KEY=${OPENAI_API_KEY}
