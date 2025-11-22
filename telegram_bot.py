@@ -24,16 +24,17 @@ from recipe_workflow import RecipeWorkflow
 load_dotenv()
 
 # Configure logging with rotation
-from logging.handlers import RotatingFileHandler
+from logging.handlers import TimedRotatingFileHandler
 
 # Create logs directory if it doesn't exist
 Path("./logs").mkdir(exist_ok=True)
 
-# Configure file handler with rotation
-file_handler = RotatingFileHandler(
+# Configure file handler with time-based rotation (daily, max 1 day retention)
+file_handler = TimedRotatingFileHandler(
     './logs/telegram_bot.log',
-    maxBytes=10*1024*1024,  # 10MB
-    backupCount=5,
+    when='midnight',  # Rotate at midnight
+    interval=1,  # Every 1 day
+    backupCount=0,  # No backups, only keep current day
     encoding='utf-8'
 )
 file_handler.setLevel(logging.INFO)

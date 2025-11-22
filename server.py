@@ -24,16 +24,17 @@ from slowapi.errors import RateLimitExceeded
 load_dotenv()
 
 # Configure logging with rotation
-from logging.handlers import RotatingFileHandler
+from logging.handlers import TimedRotatingFileHandler
 
 # Create logs directory if it doesn't exist
 Path("./logs").mkdir(exist_ok=True)
 
-# Configure root logger with file rotation
-file_handler = RotatingFileHandler(
+# Configure root logger with time-based rotation (daily, max 1 day retention)
+file_handler = TimedRotatingFileHandler(
     './logs/server.log',
-    maxBytes=10*1024*1024,  # 10MB
-    backupCount=5,
+    when='midnight',  # Rotate at midnight
+    interval=1,  # Every 1 day
+    backupCount=0,  # No backups, only keep current day
     encoding='utf-8'
 )
 file_handler.setLevel(logging.INFO)
@@ -454,12 +455,12 @@ def main():
     is_development = ENVIRONMENT == "development"
 
     if is_development:
-        print("🔧 Running in DEVELOPMENT mode (auto-reload enabled, single worker)")
+        print("🔧 Running in DEVELOPMENT mode (auto-reload enabled)")
     else:
-        print("🚀 Running in PRODUCTION mode (4 workers for better concurrency)")
+        print("🚀 Running in PRODUCTION mode (single worker for Telegram bot compatibility)")
 
-    # Configure uvicorn with multiple workers in production
-    # Note: workers parameter cannot be used with reload=True
+    # Configure uvicorn
+    # Note: Using single worker because Telegram bot can only have one active connection
     uvicorn_config = {
         "app": "server:app",
         "host": "0.0.0.0",
@@ -469,8 +470,6 @@ def main():
 
     if is_development:
         uvicorn_config["reload"] = True
-    else:
-        uvicorn_config["workers"] = 4  # Multiple workers for handling concurrent image requests
 
     uvicorn.run(**uvicorn_config)
 

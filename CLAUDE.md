@@ -71,6 +71,54 @@ hugo_generator.py → frontend/content/recipes/Recipe_Name.md + frontend/static/
 Hugo rebuild (subprocess) → frontend/public/ (static site served by FastAPI)
 ```
 
+## Dependencies
+
+**Key Python Packages (see requirements.txt):**
+- `yt-dlp>=2024.0.0` - Instagram video downloader
+- `openai>=1.0.0` - Whisper API (transcription) and GPT-4o (recipe parsing)
+- `ffmpeg-python>=0.2.0` - Audio extraction wrapper (requires system ffmpeg)
+- `fastapi>=0.104.0` + `uvicorn[standard]>=0.24.0` - Web server
+- `python-telegram-bot>=20.0` - Telegram bot integration (async API)
+- `slowapi>=0.1.9` - Rate limiting for FastAPI
+- `pyjwt>=2.8.0` - JWT-based session authentication
+- `tenacity>=8.2.0` - Retry logic for API calls
+
+**System Dependencies:**
+- `ffmpeg` - Audio/video processing (required by ffmpeg-python)
+- `hugo` (extended) - Static site generator (v0.151.0 in Docker, any recent version locally)
+
+## Initial Setup
+
+**Prerequisites:**
+- Python 3.11+ (3.7+ works but 3.11 recommended for Docker)
+- ffmpeg (for audio extraction)
+- Hugo extended v0.151.0+ (for building the site)
+
+**First-time setup:**
+```bash
+# Install system dependencies (macOS)
+brew install ffmpeg hugo
+
+# Create virtual environment
+python3 -m venv venv
+source venv/bin/activate
+
+# Install Python dependencies
+pip install -r requirements.txt
+
+# Configure environment variables
+cp .env.example .env
+# Edit .env and add your OPENAI_API_KEY and TELEGRAM_BOT_TOKEN
+
+# Build Hugo site for first time
+cd frontend
+hugo --gc --minify
+cd ..
+
+# Create tmp directory for videos
+mkdir -p tmp
+```
+
 ## Development Commands
 
 ### Local Development
@@ -80,6 +128,8 @@ Hugo rebuild (subprocess) → frontend/public/ (static site served by FastAPI)
 python server.py
 ```
 Server runs on port 8000 and serves Hugo site at http://localhost:8000
+
+Logs are written to `./logs/server.log` with automatic rotation (10MB max, 5 backups)
 
 **Process single recipe manually:**
 ```bash
@@ -124,24 +174,68 @@ docker-compose exec recipe-server bash
 
 ### Testing Individual Components
 
+Each component can be run standalone for testing:
+
 **Test Instagram downloader:**
 ```bash
 python instagram_downloader.py https://www.instagram.com/reel/ABC123/
+# Downloads to ./tmp/ by default
 ```
 
 **Test audio extraction/transcription:**
 ```bash
 python audio_extractor.py video.mp4
+# Extracts audio to video.mp3, then transcribes with Whisper API
+# Audio file is deleted by default unless --keep-audio flag is used
 ```
 
 **Test recipe parsing:**
 ```bash
 python recipe_parser.py "First, mix 2 eggs..."
+# Parses raw transcript text into structured recipe data
+# Outputs JSON to stdout
 ```
 
 **Test API endpoints:**
 ```bash
 python test_api.py
+# Runs a suite of tests against the running server
+# Server must be running on port 8000
+```
+
+### Debugging Tips
+
+**Check logs:**
+```bash
+# Local development
+tail -f logs/server.log
+
+# Docker
+docker-compose logs -f recipe-server
+```
+
+**Test full workflow without Telegram:**
+```bash
+python recipe_workflow.py https://www.instagram.com/reel/ABC123/ --keep-audio
+# Add --keep-audio to inspect audio extraction
+# Add --no-keep-video to delete video after processing
+# Add --no-enhance to skip enhancement step (faster)
+```
+
+**Inspect generated recipe:**
+```bash
+# Find most recently created recipe
+ls -lt frontend/content/recipes/ | head -5
+
+# View the markdown
+cat frontend/content/recipes/Recipe_Name.md
+```
+
+**Manually rebuild Hugo after making template changes:**
+```bash
+cd frontend
+hugo --gc --minify --verbose
+# Use --verbose to see detailed build output
 ```
 
 ## Critical Implementation Details
@@ -207,6 +301,16 @@ The FastAPI server (`server.py`) runs on port 8000 and:
 - Only provides utility endpoints: `/api/health`, `/api/rebuild`, `/login`, `/logout`
 - All recipe processing is done through the Telegram bot, not via REST API
 - Optional password protection with JWT-based sessions (30-day sliding expiration)
+- Rate limiting via slowapi (uses get_remote_address as key function)
+- Rotating file logs in `./logs/` directory (10MB max per file, 5 backups)
+
+**Password Protection Details:**
+When `WEBSITE_PASSWORD` is set, the server:
+1. Redirects all requests to `/login` if not authenticated
+2. Uses JWT tokens stored in httpOnly cookies
+3. Tokens expire after 30 days but are automatically refreshed on each request (sliding expiration)
+4. In production mode (`ENVIRONMENT=production`), requires HTTPS for secure cookies
+5. Login page served from `frontend/content/login.md` via custom layout
 
 ### Environment Variables
 
@@ -224,11 +328,13 @@ Optional:
 ### Hugo Configuration
 
 Key settings in `frontend/hugo.toml`:
-- `baseURL` must match server port (currently http://localhost:8000/)
+- `baseURL` is set to '/' (dynamic, works with any domain)
+- `WEBSITE_URL` env var controls the domain for recipe links in Telegram bot
 - Custom layouts in `frontend/layouts/` override the Dream theme
 - Recipe pages MUST be in `frontend/content/recipes/` directory
 - Images MUST be in `frontend/static/images/` directory
 - Unsafe HTML is enabled in markdown (`markup.goldmark.renderer.unsafe = true`)
+- Using Dream theme as base, but all critical layouts are overridden in `frontend/layouts/`
 
 ## File Structure Notes
 
@@ -259,6 +365,17 @@ Key settings in `frontend/hugo.toml`:
 - `Dockerfile` - Multi-stage build, supports ARM64 and AMD64
 - `docker-compose.yml` - Orchestration with persistent volumes
 - `DEPLOYMENT.md` - Comprehensive deployment documentation
+
+**Docker Volumes:**
+The docker-compose setup persists data across restarts using named volumes:
+- `hugo-content:/app/frontend/content` - Recipe markdown files
+- `hugo-images:/app/frontend/static/images` - Recipe images
+- `hugo-public:/app/frontend/public` - Built Hugo site
+- `recipe-videos:/app/tmp` - Downloaded Instagram videos
+- `recipe-logs:/app/logs` - Server and application logs
+
+**Other directories:**
+- `logs/` - Local development logs (created automatically, not in git)
 
 ## Common Patterns
 
@@ -326,6 +443,33 @@ Preserve brutalist design principles when modifying:
 - Font weight 900 for headings
 - Uppercase text with tight letter-spacing (-0.03em)
 
+## Error Handling & Recovery
+
+**Pipeline Resilience:**
+The recipe workflow (recipe_workflow.py) is designed to continue even if some steps fail:
+- If transcription fails, it uses an empty string as transcript
+- If enhancement fails, it falls back to the basic parsed recipe
+- Recipe parser uses tenacity for automatic retries on API failures
+
+**Manual Recovery:**
+If a recipe fails midway through processing:
+1. Video and metadata are already saved to `tmp/`
+2. Can resume from any step by running components individually
+3. Audio can be re-extracted from the saved video
+4. Recipe can be re-parsed from saved transcript
+
+**Example manual recovery:**
+```bash
+# If transcription failed, retry just that step
+python audio_extractor.py tmp/saved_video.mp4
+
+# If parsing failed, retry with saved transcript
+python recipe_parser.py "$(cat transcript.txt)"
+
+# Generate Hugo page manually with recipe JSON
+# (requires modifying hugo_generator.py or using Python API)
+```
+
 ## Troubleshooting
 
 ### Hugo not rebuilding
@@ -339,7 +483,9 @@ hugo --gc --minify
 Check whitelist configuration. Use `/myid` command to verify user ID is in `TELEGRAM_WHITELIST`.
 
 ### Recipe parsing returns wrong language
-Verify system prompt in `recipe_parser.py` line 56 contains: "ALL ingredient names MUST be in English - translate any non-English ingredient names to English"
+Verify system prompt in `recipe_parser.py` contains: "ALL ingredient names MUST be in English - translate any non-English ingredient names to English"
+
+The recipe parser loads prompts from `prompts/recipe_parsing.txt`, so check that file.
 
 ### Docker build fails on Hugo step
 The Dockerfile uses `TARGETARCH` to download correct Hugo binary (ARM64 vs AMD64). Ensure Docker BuildKit is enabled.
@@ -355,6 +501,56 @@ Check that:
 1. The `tmp/` directory exists in the project root
 2. The workflow is using `output_dir="./tmp"` when calling `process_recipe()`
 3. Videos should never be deleted - they are kept permanently in `tmp/`
+
+### OpenAI API rate limits
+If you're processing many recipes:
+- Whisper API has rate limits based on your OpenAI tier
+- GPT-4o has separate rate limits (requests per minute and tokens per minute)
+- The recipe_parser.py uses tenacity with exponential backoff for automatic retries
+- Check rate limits at https://platform.openai.com/account/rate-limits
+
+### yt-dlp Instagram download failures
+Instagram occasionally blocks yt-dlp. If downloads fail:
+```bash
+# Update yt-dlp to latest version
+pip install --upgrade yt-dlp
+
+# Test with a known working public post
+python instagram_downloader.py https://www.instagram.com/reel/[test-id]/
+```
+
+### Homepage loading many images at once
+When the landing page displays many recipe cards, all images load simultaneously which can cause:
+- Network connection errors (200 response but connection lost)
+- Slow page load times
+- Browser performance issues
+
+**Current implementation:**
+- Lazy loading is already enabled (`loading="lazy"` on line 5 of `frontend/layouts/partials/recipe-card.html`)
+- However, browser lazy loading may not be aggressive enough for many high-res images
+
+**Additional solutions to implement:**
+1. **Pagination** - Limit recipes per page using Hugo's pagination (modify `frontend/layouts/index.html`)
+   ```html
+   {{ $paginator := .Paginate (where .Site.RegularPages "Section" "recipes") 12 }}
+   {{ range $paginator.Pages }}
+     {{ partial "recipe-card.html" . }}
+   {{ end }}
+   {{ template "_internal/pagination.html" . }}
+   ```
+
+2. **Image optimization** - Compress/resize images in `hugo_generator.py` before saving to `frontend/static/images/`
+   - Install Pillow: `pip install Pillow`
+   - Resize images to max 1200px width
+   - Compress quality to 85%
+
+3. **Thumbnail generation** - Create separate thumbnail folder and modify recipe-card.html to use smaller versions
+
+4. **Limit initial load** - Show only 9-12 recipes initially with "Load More" button
+
+5. **Image placeholders** - Use blur-up technique with low-res placeholders
+
+The images are downloaded from Instagram posts and saved directly to `frontend/static/images/` without compression. They can be quite large (often 1080x1350px or larger), which causes the connection issues when loading many simultaneously.
 
 ## Cost Considerations
 
