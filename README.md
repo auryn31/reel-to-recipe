@@ -1,531 +1,193 @@
-# Instagram Recipe to Hugo
+# Reel to Recipe
 
-A Python-based toolkit to download Instagram recipe videos, transcribe them, extract recipe information using AI, and create beautifully formatted Hugo recipe pages.
+Turn Instagram recipe reels into a browsable, 100% vegan recipe website.
 
-## Features
+Send a reel link (iOS Shortcut, Telegram bot or REST API). The pipeline downloads the video, transcribes it, extracts a structured recipe with an LLM, veganizes it, and publishes a page on a brutalist [Hugo](https://gohugo.io/) site served by FastAPI.
 
-### Complete Recipe Workflow
-- **Download** Instagram reels and video posts with metadata
-- **Transcribe** video audio using DeepSeek ASR
-- **Parse** recipes using DeepSeek to extract ingredients, instructions, and more
-- **Enhance** recipes with substitutions, storage tips, and pairing suggestions
-- **Generate** Hugo-ready recipe pages directly to your Hugo site
+| Landing page | Recipe page |
+|---|---|
+| ![Landing page with the recipe grid](img/landingpage.jpg) | ![Generated recipe page](img/recipe.jpg) |
 
-### Individual Tools
-Each component can be used independently:
-- `server.py` - FastAPI server with Telegram bot integration
-- `telegram_bot.py` - Standalone Telegram bot
-- `recipe_service.py` - Background job queue shared by the API and bot
-- `config.py` - LLM / transcription provider settings
+## How it works
 
-**Share from iPhone:** see [IOS_SHORTCUT.md](IOS_SHORTCUT.md) (`POST /api/recipes`).
-- `instagram_downloader.py` - Download videos and metadata
-- `audio_extractor.py` - Extract and transcribe audio
-- `recipe_parser.py` - Parse recipe information with AI
-- `hugo_generator.py` - Generate Hugo recipe pages directly
-- `obsidian_generator.py` - (Legacy) Generate Obsidian markdown notes
-- `recipe_workflow.py` - Complete end-to-end automation
+```
+Instagram URL
+  → instagram_downloader.py   yt-dlp: video + metadata (kept in tmp/)
+  → audio_extractor.py        ffmpeg + DeepSeek ASR: transcript
+  → recipe_parser.py          DeepSeek chat: structured recipe
+  → recipe_parser.py          enhancement: substitutions, storage, pairings
+  → hugo_generator.py         frontend/content/recipes/*.md + frontend/static/images/*
+  → site_builder.py           hugo --gc --minify → frontend/public/
+```
+
+Every recipe is output in English, with metric units and Celsius, and made vegan (replaced ingredients are noted, e.g. "tofu (originally chicken)"). The prompts live in `prompts/` and can be edited without code changes.
 
 ## Requirements
 
-- Python 3.7+
-- yt-dlp
-- DeepSeek API key (used for parsing and transcription)
-- ffmpeg (for audio extraction)
-- Hugo (for building the website)
+- Python 3.11+ (3.7+ works, 3.11 recommended)
+- [ffmpeg](https://ffmpeg.org/)
+- [Hugo extended](https://gohugo.io/installation/) (v0.151.0 in Docker, any recent version locally)
+- A [DeepSeek API key](https://platform.deepseek.com/api_keys) (chat and ASR)
 
-## Installation
+## Setup
 
-1. Clone this repository or download the files
+```bash
+brew install ffmpeg hugo            # or your platform's equivalent
 
-2. Install system dependencies:
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 
-   **macOS:**
-   ```bash
-   brew install ffmpeg hugo
-   ```
+cp .env.example .env                # then edit .env
 
-   **Ubuntu/Debian:**
-   ```bash
-   sudo apt-get install ffmpeg
-   # Install Hugo from https://gohugo.io/installation/
-   ```
+cd frontend && hugo --gc --minify && cd ..
+mkdir -p tmp
+```
 
-   **Windows:**
-   - Download ffmpeg from [ffmpeg.org](https://ffmpeg.org/)
-   - Download Hugo from [gohugo.io](https://gohugo.io/installation/)
+## Configuration
 
-3. Create a virtual environment (recommended):
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate  # On Windows: venv\Scripts\activate
-   ```
+Set these in `.env` (see `.env.example` for the full list):
 
-4. Install Python dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
+| Variable | Required | Purpose |
+|---|---|---|
+| `DEEPSEEK_API_KEY` | yes | Parsing/enhancement (chat) and transcription (ASR) |
+| `DEEPSEEK_MODEL` | no | Chat model override (default `deepseek-flash`) |
+| `API_TOKEN` | for the API | Bearer token for `POST /api/recipes` and `/api/rebuild`. These endpoints are disabled if neither this nor `WEBSITE_PASSWORD` is set |
+| `TELEGRAM_BOT_TOKEN` | for the bot | From [@BotFather](https://t.me/botfather) |
+| `TELEGRAM_WHITELIST` | for the bot | Comma-separated Telegram user IDs. Empty means deny everyone (unless `TELEGRAM_ALLOW_ALL=true`) |
+| `WEBSITE_URL` | no | Base URL for recipe links (default `http://localhost:8000`) |
+| `WEBSITE_PASSWORD` | no | Password-protects the site with a JWT login (30-day sliding session) |
+| `SECRET_KEY` | in production with `WEBSITE_PASSWORD` | Signs session cookies. Generate with `python -c "import secrets; print(secrets.token_hex(32))"` |
+| `ENVIRONMENT` | no | `production` enforces HTTPS-only cookies |
+| `HUGO_SITE_PATH` | no | Hugo site location (default `./frontend`) |
 
-5. Set up your API keys:
-
-   Create a `.env` file in the project root:
-   ```bash
-   cp .env.example .env
-   ```
-
-   Then edit `.env` and add your keys:
-   ```
-   DEEPSEEK_API_KEY=your-actual-api-key-here
-   # for the iOS Shortcut / API (see IOS_SHORTCUT.md):
-   API_TOKEN=a-long-random-string
-   TELEGRAM_BOT_TOKEN=your-telegram-bot-token-here  # Optional
-   TELEGRAM_WHITELIST=your-telegram-user-id  # Optional, for restricting bot access
-   ```
-
-   - Get DeepSeek API key from: https://platform.deepseek.com/api_keys
-   - Get Telegram bot token from: @BotFather on Telegram (optional)
-   - Get your Telegram user ID from: @userinfobot on Telegram (optional)
-
-6. Build the Hugo site initially:
-   ```bash
-   cd hugo-site/recipe-website
-   hugo
-   cd ../..
-   ```
+Every request spends API credits, so keep the bot whitelist and API token set.
 
 ## Usage
 
-### Server Mode with Telegram Bot (Easiest!)
-
-Run the server to host your Hugo recipe site, process recipes via API, and enable Telegram bot:
+### Run the server
 
 ```bash
 python server.py
 ```
 
-The server will:
-- Host your Hugo recipe site at http://localhost:8080
-- Provide an API at http://localhost:8080/docs for processing recipes
-- Run a Telegram bot (if `TELEGRAM_BOT_TOKEN` is set)
-- Automatically rebuild Hugo when new recipes are added
+The server listens on http://localhost:8000. It serves the Hugo site, exposes the API, runs the Telegram bot (if configured) and rebuilds Hugo after each new recipe. Logs go to `logs/server.log` (10 MB rotation, 5 backups).
 
-**Using the Telegram Bot:**
+### Add recipes
 
-1. Create a bot on Telegram by messaging @BotFather
-2. Get your Telegram user ID from @userinfobot
-3. Add bot token and your user ID to `.env` file (for whitelist protection)
-4. Start the server with `python server.py`
-5. Send your bot an Instagram URL on Telegram
-6. The bot will process the recipe and send you:
-   - Progress updates for each step
-   - Recipe ingredients and instructions
-   - A link to view the full recipe on your website
+**iOS Shortcut:** share a reel from Instagram. See [IOS_SHORTCUT.md](IOS_SHORTCUT.md).
 
-**Security Note:** The bot denies everyone when `TELEGRAM_WHITELIST` is empty (set `TELEGRAM_ALLOW_ALL=true` to override). This matters because every request spends API credits.
-
-**Add a recipe via API:**
+**REST API:** requests are queued and processed one at a time.
 
 ```bash
-curl -X POST "http://localhost:8080/api/recipe" \
+curl -X POST http://localhost:8000/api/recipes \
+  -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"url": "https://www.instagram.com/reel/ABC123/", "enhance": true}'
+  -d '{"url": "https://www.instagram.com/reel/ABC123/"}'
+# → 202 {"id": "...", "status_url": "/api/recipes/<id>", ...}
+
+curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8000/api/recipes/<id>
 ```
 
-Or use the interactive API docs at http://localhost:8080/docs
+The body can also be a form field (`url`/`text`) or raw text containing the link.
 
-**API Endpoints:**
-- `POST /api/recipe` - Process a new Instagram recipe
-- `GET /api/recipes` - List all recipes
-- `POST /api/rebuild` - Manually rebuild Hugo site
-- `GET /api/health` - Health check
+| Endpoint | Auth | Description |
+|---|---|---|
+| `POST /api/recipes` | yes | Queue a reel (rate limited to 10/min) |
+| `GET /api/recipes/{job_id}` | yes | Poll job status |
+| `POST /api/rebuild` | yes | Rebuild the Hugo site |
+| `GET /api/health` | no | Health check |
+| `GET /login`, `POST /login`, `GET /logout` | n/a | Site login (when `WEBSITE_PASSWORD` is set) |
 
-### Complete Recipe Workflow (Recommended)
+**Telegram bot:** send an Instagram URL to your bot. It reports progress and replies with the recipe link. Commands: `/start`, `/help`, `/myid` (shows your user ID and whitelist status). Setup details are in [TELEGRAM_SETUP.md](TELEGRAM_SETUP.md).
 
-Process an Instagram recipe video end-to-end:
+**Command line:**
 
 ```bash
 python recipe_workflow.py https://www.instagram.com/reel/ABC123/
+# --no-enhance      skip the enhancement step
+# --keep-audio      keep the extracted audio for debugging
+# --no-keep-video   delete the video afterwards (videos are kept by default)
 ```
 
-This will automatically save the recipe to `./hugo-site/recipe-website/content/recipes/` and any images to `./hugo-site/recipe-website/static/images/`.
-
-**Advanced Options:**
+### Run individual steps
 
 ```bash
-# Specify Hugo site path
-python recipe_workflow.py https://www.instagram.com/reel/ABC123/ --hugo-site ./my-hugo-site
-
-# Skip recipe enhancement (faster)
-python recipe_workflow.py https://www.instagram.com/reel/ABC123/ --no-enhance
-
-# Delete video after processing
-python recipe_workflow.py https://www.instagram.com/reel/ABC123/ --no-keep-video
-
-# Keep audio file for debugging
-python recipe_workflow.py https://www.instagram.com/reel/ABC123/ --keep-audio
+python instagram_downloader.py https://www.instagram.com/reel/ABC123/   # → ./tmp
+python audio_extractor.py video.mp4                                      # transcribe
+python recipe_parser.py "First, mix 2 eggs with flour..."                # JSON to stdout
 ```
 
-### Individual Tools
-
-#### 1. Download Video Only
-
-```bash
-python instagram_downloader.py https://www.instagram.com/reel/ABC123/
-```
-
-#### 2. Extract and Transcribe Audio
-
-```bash
-python audio_extractor.py video.mp4
-```
-
-#### 3. Parse Recipe from Text
-
-```bash
-python recipe_parser.py "First, mix 2 eggs with flour..."
-```
-
-### As a Python Module
+### Python API
 
 ```python
 from recipe_workflow import RecipeWorkflow
 
-# Initialize workflow
-workflow = RecipeWorkflow(
-    openai_api_key='your-api-key',
-    hugo_site_path='./hugo-site/recipe-website'
-)
-
-# Process recipe
+workflow = RecipeWorkflow()
 result = workflow.process_recipe(
-    instagram_url='https://www.instagram.com/reel/ABC123/',
-    enhance=True
+    instagram_url="https://www.instagram.com/reel/ABC123/",
+    enhance=True,
+    output_dir="./tmp",
 )
-
-print(f"Recipe: {result['recipe_data']['title']}")
-print(f"Note saved to: {result['note_path']}")
 ```
 
-## Supported URL Formats
+Supported links: reels (`/reel/`), posts (`/p/`) and share links (`/share/`). Only public content works.
 
-- Reels: `https://www.instagram.com/reel/ABC123/`
-- Posts: `https://www.instagram.com/p/ABC123/`
-- Share links: `https://www.instagram.com/share/ABC123/`
+## Docker
 
-## Output
-
-### Hugo Recipe Page
-
-The generated Hugo recipe page includes:
-
-- **YAML frontmatter** with metadata (tags, difficulty, servings, source)
-- **Recipe title and description**
-- **Info section** (prep time, cook time, servings, difficulty)
-- **Ingredients list** with quantities and notes
-- **Step-by-step instructions**
-- **Tips and tricks**
-- **Substitutions** for ingredients
-- **Storage recommendations**
-- **Pairing suggestions**
-- **Nutritional highlights**
-- **Source information** (author, URL, likes, comments)
-- **Video transcript** (collapsible section)
-
-### Example Hugo Recipe Page Structure
-
-```markdown
----
-title: Fluffy Pancakes
-date: 2025-10-20
-tags: [recipe, instagram, breakfast, quick]
-difficulty: Easy
-servings: 4
-source: Instagram
-source_url: https://www.instagram.com/reel/ABC123/
-author: Chef Name
----
-
-# Fluffy Pancakes
-
-_Delicious and fluffy pancakes perfect for weekend breakfast_
-
-## 📊 Info
-
-- **Prep Time:** 10 min
-- **Cook Time:** 15 min
-- **Total Time:** 25 min
-- **Servings:** 4
-- **Difficulty:** Easy
-
-## 🛒 Ingredients
-
-- 2 cups all-purpose flour
-- 2 tablespoons sugar
-- 2 teaspoons baking powder
-- 1/2 teaspoon salt
-- 2 eggs _room temperature_
-- 1 3/4 cups milk
-
-## 👨‍🍳 Instructions
-
-1. Mix dry ingredients in a large bowl
-2. Whisk eggs and milk together
-3. Combine wet and dry ingredients
-4. Cook on griddle until bubbles form
-
-...
+```bash
+docker-compose up -d                       # build and run
+docker-compose logs -f recipe-server       # logs
+docker-compose down && docker-compose up -d --build   # after code changes
 ```
 
-## Example Workflow Output
+Recipes, images, the built site, videos and logs persist in named volumes. See [DEPLOYMENT.md](DEPLOYMENT.md) for production details.
+
+## Project structure
 
 ```
-============================================================
-RECIPE WORKFLOW STARTING
-============================================================
-
-[1/5] Downloading Instagram reel...
-✓ Video downloaded: ig-reel_20251020_105904.mp4
-✓ Metadata saved: ig-reel_20251020_105904.mp4.json
-
-[2/5] Extracting and transcribing audio...
-Extracting audio from ig-reel_20251020_105904.mp4...
-Audio extracted successfully: ig-reel_20251020_105904.mp3
-Transcribing audio using DeepSeek ASR...
-✓ Transcription complete: 487 characters
-
-[3/5] Parsing recipe using the LLM...
-Parsing recipe using OpenAI GPT...
-✓ Recipe parsed: Chocolate Chip Cookies
-
-[4/5] Enhancing recipe with additional details...
-✓ Recipe enhanced
-
-[5/5] Generating Hugo recipe note...
-✓ Recipe note created: hugo-site/recipe-website/content/recipes/Chocolate_Chip_Cookies.md
-
-============================================================
-WORKFLOW COMPLETE!
-============================================================
-
-📖 Recipe: Chocolate Chip Cookies
-📁 Note:   hugo-site/recipe-website/content/recipes/Chocolate_Chip_Cookies.md
-🎥 Video:  ig-reel_20251020_105904.mp4
-============================================================
+server.py               FastAPI server, API, Hugo hosting, Telegram bot startup
+recipe_service.py       Single-worker job queue shared by the API and the bot
+recipe_workflow.py      End-to-end pipeline orchestration
+instagram_downloader.py yt-dlp download
+audio_extractor.py      ffmpeg + DeepSeek ASR (16 kHz WAV, 100 s chunks)
+recipe_parser.py        DeepSeek parsing and enhancement
+hugo_generator.py       Markdown + frontmatter + image download
+site_builder.py         Shared Hugo build helper
+telegram_bot.py         Telegram bot
+config.py               LLM / transcription provider settings
+prompts/                Editable LLM prompts
+frontend/               Hugo site (custom layouts, content, static images)
+tmp/                    Downloaded videos and metadata
+test_api.py             API test script (server must be running)
 ```
+
+## Customizing
+
+- **Prompts:** edit `prompts/recipe_parsing.txt` and `prompts/recipe_enhancement.txt`. Keep the English, metric and vegan requirements. Changes apply to the next recipe.
+- **Recipe structure:** edit `frontend/archetypes/default.md`.
+- **Design:** styles are embedded in `frontend/layouts/`. Keep the brutalist look: black and white, 3px borders, heavy uppercase type.
+
+After changing layouts, rebuild with `cd frontend && hugo --gc --minify`.
 
 ## Troubleshooting
 
-### "LLM API key not set"
-Make sure you've created a `.env` file with your API key:
-```bash
-cp .env.example .env
-# Edit .env and add your actual API key
-```
+- **Instagram download fails:** Instagram sometimes blocks yt-dlp. Run `pip install --upgrade yt-dlp`. Private or deleted posts can't be downloaded.
+- **`ffmpeg not found`:** install ffmpeg (`brew install ffmpeg`, `apt-get install ffmpeg`).
+- **Transcription fails:** check `DEEPSEEK_API_KEY`, its credit balance, and that the video has audio. ASR allows 50 concurrent requests, and 429/503/504 are retried.
+- **Bot doesn't respond:** send `/myid` and make sure your ID is in `TELEGRAM_WHITELIST`.
+- **Site not updating:** run `cd frontend && hugo --gc --minify`.
+- **Missing images:** check that the file exists in `frontend/static/images/` and the frontmatter has `image: /images/<file>`.
 
-Or set it as an environment variable:
-```bash
-export DEEPSEEK_API_KEY='your-api-key-here'
-```
+## Cost
 
-### "yt-dlp is not installed"
-Make sure you've installed the requirements:
-```bash
-pip install -r requirements.txt
-```
-
-### "ffmpeg not found"
-Install ffmpeg for your operating system:
-- **macOS:** `brew install ffmpeg`
-- **Ubuntu:** `sudo apt-get install ffmpeg`
-- **Windows:** Download from [ffmpeg.org](https://ffmpeg.org/)
-
-### "Failed to fetch metadata from Instagram"
-This could happen if:
-- The URL is invalid or the post has been deleted
-- The post is private (this tool only works with public posts)
-- Instagram has updated their API (try updating yt-dlp: `pip install --upgrade yt-dlp`)
-
-### "Failed to transcribe audio"
-Check that:
-- Your OpenAI API key is valid
-- The video has audio content
-- Your API key has sufficient credits
-
-### Rate Limiting
-If you're downloading many videos:
-- Instagram may temporarily rate limit your requests (wait a few minutes)
-- OpenAI has rate limits based on your tier (check your usage dashboard)
-
-## Cost Estimates
-
-DeepSeek API usage (approximate, per recipe):
-- **ASR** (transcription): ~$0.12 per hour of audio (a 1-minute reel is ~$0.002)
-- **Chat** (parsing + enhancement): well under $0.01 per recipe
-
-**Total:** typically around a cent per recipe video
-
-## Project Structure
-
-```
-instagram_reel/
-├── server.py                  # FastAPI server with Telegram bot
-├── telegram_bot.py            # Telegram bot integration
-├── instagram_downloader.py   # Download videos and metadata
-├── audio_extractor.py         # Extract and transcribe audio
-├── recipe_parser.py           # Parse recipes with GPT
-├── hugo_generator.py          # Generate Hugo recipe pages
-├── obsidian_generator.py      # (Legacy) Generate Obsidian notes
-├── recipe_workflow.py         # Complete automation script
-├── sync_to_hugo.py            # (Legacy) Sync Obsidian to Hugo
-├── test_api.py                # API testing script
-├── requirements.txt           # Python dependencies
-├── .env.example               # Environment variables template
-├── .gitignore                 # Git ignore rules
-├── README.md                  # This file
-└── hugo-site/                 # Hugo website
-    └── recipe-website/        # Hugo site files
-        ├── content/           # Markdown content (recipes auto-generated here)
-        ├── static/            # Static assets (images auto-saved here)
-        ├── public/            # Built site (served by server)
-        ├── themes/            # Hugo themes
-        └── hugo.toml          # Hugo configuration
-```
-
-## Hugo Website
-
-This project includes a complete Hugo-based website to display your recipes online!
-
-### Quick Start (Server Mode)
-
-1. **Start the server:**
-   ```bash
-   python server.py
-   ```
-
-2. **Open your browser:**
-   http://localhost:8080
-
-3. **Add recipes:**
-   - **Via Telegram:** Send an Instagram URL to your bot
-   - **Via API:** Visit http://localhost:8080/docs for interactive API
-   - **Via curl:**
-     ```bash
-     curl -X POST "http://localhost:8080/api/recipe" \
-       -H "Content-Type: application/json" \
-       -d '{"url": "https://www.instagram.com/reel/ABC123/"}'
-     ```
-
-### Telegram Bot Setup
-
-1. **Create a Telegram bot:**
-   - Open Telegram and message [@BotFather](https://t.me/botfather)
-   - Send `/newbot` and follow the instructions
-   - Copy the bot token you receive
-
-2. **Get your Telegram User ID (for whitelist):**
-   - Start your bot temporarily to get your ID
-   - OR use [@userinfobot](https://t.me/userinfobot) on Telegram
-   - Send any message and it will show your user ID
-
-3. **Add configuration to .env:**
-   ```
-   TELEGRAM_BOT_TOKEN=your-bot-token-here
-   TELEGRAM_WHITELIST=your-user-id-here
-   ```
-
-   For multiple users (comma-separated):
-   ```
-   TELEGRAM_WHITELIST=123456789,987654321
-   ```
-
-   To allow all users (not recommended):
-   ```
-   TELEGRAM_WHITELIST=
-   ```
-
-4. **Start the server:**
-   ```bash
-   python server.py
-   ```
-
-5. **Use your bot:**
-   - Find your bot on Telegram
-   - Send `/start` to begin
-   - Send any Instagram recipe URL
-   - Bot will process it and send you updates and the final recipe link
-
-**Telegram Bot Features:**
-- ✅ **Whitelist protection** - Only authorized users can use the bot
-- 📊 Real-time progress updates for each processing step
-- 📝 Recipe ingredients and instructions summary
-- 🔗 Direct link to view full recipe on your website
-- 🌐 Works alongside the web server and API
-
-**Telegram Bot Commands:**
-- `/start` - Show welcome message and instructions
-- `/help` - Show help and usage information
-- `/myid` - Show your Telegram user ID and whitelist status
-
-### Manual Workflow
-
-1. **Process recipes from Instagram:**
-   ```bash
-   python recipe_workflow.py https://www.instagram.com/reel/ABC123/
-   ```
-
-2. **Rebuild Hugo:**
-   ```bash
-   cd hugo-site/recipe-website
-   hugo
-   ```
-
-3. **Run the Hugo dev server:**
-   ```bash
-   hugo server
-   ```
-
-4. **Open your browser:**
-   http://localhost:1313
-
-### Legacy Workflow (Obsidian → Hugo)
-
-If you still want to use Obsidian as an intermediary:
-1. Generate Obsidian notes using `obsidian_generator.py`
-2. Sync to Hugo using `python sync_to_hugo.py`
-
-### Deploy Your Site
-
-The Hugo site can be deployed to:
-- **Netlify** (recommended) - Automatic deploys from Git
-- **GitHub Pages** - Free hosting with GitHub Actions
-- **Vercel** - Fast edge hosting
-- **Any static host** - Build with `hugo --gc --minify`
-
-See `hugo-site/README.md` for detailed deployment instructions.
+Roughly one cent per recipe: ASR about $0.12 per hour of audio (about $0.002 per reel) plus well under $0.01 for chat. Usage: https://platform.deepseek.com/usage
 
 ## Notes
 
-- This tool only works with **public** Instagram content
-- Requires an OpenAI API key (costs apply)
-- Respects Instagram's terms of service - use responsibly
-- Downloaded content may be subject to copyright
-- Designed specifically for recipe videos
-
-## Dependencies
-
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp) - Video downloader
-- [DeepSeek API](https://api-docs.deepseek.com/) - Chat and speech-to-text
-- [ffmpeg](https://ffmpeg.org/) - Audio extraction
-
-## Contributing
-
-Contributions are welcome! Some ideas:
-- Support for other video platforms (YouTube, TikTok)
-- Batch processing multiple URLs
-- GUI interface
-- Automatic tagging improvements
-- Nutrition calculation integration
+- Downloaded content may be subject to copyright. Use this tool responsibly and respect Instagram's terms of service.
+- Never commit `.env` or `cookies.txt` (both are git-ignored).
 
 ## License
 
-This project is provided as-is for educational purposes. Please ensure you have the right to download and process any content you use with this tool.
+Provided as-is for educational purposes. Make sure you have the right to download and process any content you use with it.
