@@ -47,7 +47,7 @@ Common conversions:
 Extract and organize the following information:
 1. Recipe title in English (if not obvious, create a descriptive one) - add "Vegan" prefix if veganized
 2. List of ingredients with VEGAN alternatives and original noted in brackets, quantities IN METRIC UNITS (ml, l, g, kg)
-3. Step-by-step instructions in English (with temperatures in Celsius) - adjust cooking methods if needed for vegan ingredients
+3. Instructions in English as SHORT steps (with temperatures in Celsius) - adjust cooking methods if needed for vegan ingredients. Keep it tight: one action per step, at most ~15 words, imperative mood (e.g. "Fry tofu 5 min until golden."), no filler, no repeating quantities already in the ingredient list. Merge trivial steps; aim for 4-8 steps
 4. Cooking time (prep, cook, total) - adjust if vegan substitutions affect cooking time
 5. Servings
 6. Difficulty level (Easy, Medium, Hard)
@@ -62,7 +62,7 @@ Return the information as a JSON object with the following structure:
     {"item": "vegan alternative (originally non-vegan ingredient)", "quantity": "amount in metric", "notes": "optional notes"}
   ],
   "instructions": [
-    {"step": 1, "instruction": "detailed instruction adapted for vegan ingredients"}
+    {"step": 1, "instruction": "short imperative step, max ~15 words"}
   ],
   "time": {
     "prep": "prep time in minutes",

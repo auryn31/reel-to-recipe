@@ -1,13 +1,6 @@
 # Multi-stage build for optimal image size
 FROM python:3.11-slim AS builder
 
-# Install system dependencies for building Python packages
-RUN apt-get update && apt-get install -y \
-    gcc \
-    g++ \
-    ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
-
 # Create virtual environment
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
@@ -20,8 +13,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 FROM python:3.11-slim
 
 # Install runtime dependencies: Hugo and ffmpeg
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     wget \
+    ca-certificates \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
@@ -41,6 +35,8 @@ RUN HUGO_ARCH=$(case ${TARGETARCH} in \
 # Copy Python virtual environment from builder
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 
 # Set working directory
 WORKDIR /app

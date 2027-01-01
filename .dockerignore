@@ -44,7 +44,12 @@ frontend/.hugo_build.lock
 .DS_Store
 Thumbs.db
 
-# Environment
+# Environment and secrets (never bake into the image)
+.env
+.env.*
+!.env.example
+cookies.txt
+*.sh
 .env.local
 .env.*.local
 

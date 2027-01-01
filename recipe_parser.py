@@ -1,5 +1,5 @@
 """
-Parse recipe content using OpenAI GPT API.
+Parse recipe content using the DeepSeek chat API (via the OpenAI-compatible SDK).
 """
 import json
 import os
@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 import openai
 from dotenv import load_dotenv
+from config import get_settings
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 import logging
 
@@ -22,8 +23,8 @@ class RecipeParser:
 
     def __init__(
         self,
-        openai_api_key: Optional[str] = None,
-        model: str = "gpt-4o",
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
         archetype_path: str = "./frontend/archetypes/default.md",
         prompts_dir: str = "./prompts"
     ):
@@ -31,20 +32,14 @@ class RecipeParser:
         Initialize the RecipeParser.
 
         Args:
-            openai_api_key: OpenAI API key. If None, will try to get from environment.
-            model: OpenAI model to use (default: gpt-4o)
+            api_key: DeepSeek API key. If None, DEEPSEEK_API_KEY is used.
+            model: Model name. If None, DEEPSEEK_MODEL (default deepseek-flash) is used.
             archetype_path: Path to Hugo archetype file that defines the recipe template
             prompts_dir: Directory containing prompt template files
         """
-        self.api_key = openai_api_key or os.getenv("OPENAI_API_KEY")
-        if not self.api_key:
-            raise ValueError(
-                "OpenAI API key not provided. "
-                "Set OPENAI_API_KEY environment variable or pass it to the constructor."
-            )
-
-        openai.api_key = self.api_key
-        self.model = model
+        settings = get_settings(api_key)
+        self.client = openai.OpenAI(api_key=settings.api_key, base_url=settings.base_url)
+        self.model = model or settings.model
         self.archetype_path = Path(archetype_path)
         self.prompts_dir = Path(prompts_dir)
 
@@ -91,8 +86,32 @@ class RecipeParser:
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=4, max=10),
         retry=retry_if_exception_type((openai.APIError, openai.APIConnectionError, openai.RateLimitError)),
-        before_sleep=lambda retry_state: logger.warning(f"OpenAI API call failed, retrying... (attempt {retry_state.attempt_number})")
+        before_sleep=lambda retry_state: logger.warning(f"LLM API call failed, retrying... (attempt {retry_state.attempt_number})"),
+        reraise=True
     )
+    def _chat_json(self, system_prompt: str, user_prompt: str, temperature: float) -> Dict[str, Any]:
+        """Call the chat API in JSON mode (with retries) and return the parsed object."""
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            response_format={"type": "json_object"},
+            temperature=temperature,
+            # Plain extraction doesn't need chain-of-thought: faster, cheaper, and temperature applies
+            extra_body={"thinking": {"type": "disabled"}}
+        )
+        if not response.choices:
+            raise RuntimeError("LLM API returned empty choices list")
+        content = response.choices[0].message.content
+        if not content:
+            raise RuntimeError("LLM API returned empty content")
+        data = json.loads(content)
+        if not isinstance(data, dict):
+            raise RuntimeError("LLM API returned JSON that is not an object")
+        return data
+
     def parse_recipe(
         self,
         video_transcript: str,
@@ -110,7 +129,7 @@ class RecipeParser:
         Returns:
             Dictionary with parsed recipe information
         """
-        logger.info("Parsing recipe using OpenAI GPT...")
+        logger.info("Parsing recipe using LLM...")
 
         # Build system prompt with archetype template
         system_prompt = self.parsing_prompt
@@ -143,39 +162,13 @@ VIDEO TRANSCRIPT:
 Extract all recipe details and return as JSON."""
 
         try:
-            response = openai.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.3
-            )
-
-            # Validate response structure
-            if not response.choices:
-                raise RuntimeError("OpenAI API returned empty choices list")
-            if not response.choices[0].message.content:
-                raise RuntimeError("OpenAI API returned empty content")
-
-            recipe_json = response.choices[0].message.content
-            recipe_data = json.loads(recipe_json)
-
-            logger.info(f"Recipe parsed successfully: {recipe_data.get('title', 'Unknown')}")
-            return recipe_data
-
+            recipe_data = self._chat_json(system_prompt, user_prompt, 0.3)
         except json.JSONDecodeError as e:
             raise RuntimeError(f"Failed to parse recipe JSON: {e}")
-        except Exception as e:
-            raise RuntimeError(f"Failed to parse recipe: {str(e)}")
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=4, max=10),
-        retry=retry_if_exception_type((openai.APIError, openai.APIConnectionError, openai.RateLimitError)),
-        before_sleep=lambda retry_state: logger.warning(f"OpenAI API call failed during enhancement, retrying... (attempt {retry_state.attempt_number})")
-    )
+        logger.info(f"Recipe parsed successfully: {recipe_data.get('title', 'Unknown')}")
+        return recipe_data
+
     def enhance_recipe(self, recipe_data: Dict[str, Any]) -> Dict[str, Any]:
         """
         Enhance recipe with additional information like nutritional estimates or substitutions.
@@ -195,31 +188,12 @@ Extract all recipe details and return as JSON."""
 {json.dumps(recipe_data, indent=2)}"""
 
         try:
-            response = openai.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.5
-            )
-
-            # Validate response structure
-            if not response.choices:
-                raise RuntimeError("OpenAI API returned empty choices list")
-            if not response.choices[0].message.content:
-                raise RuntimeError("OpenAI API returned empty content")
-
-            enhancements = json.loads(response.choices[0].message.content)
+            enhancements = self._chat_json(system_prompt, user_prompt, 0.5)
             recipe_data['enhancements'] = enhancements
-
             logger.info("Recipe enhanced successfully")
-            return recipe_data
-
         except Exception as e:
             logger.warning(f"Failed to enhance recipe: {e}")
-            return recipe_data
+        return recipe_data
 
 
 def main():

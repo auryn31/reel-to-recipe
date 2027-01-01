@@ -15,12 +15,17 @@ services:
         max-size: "10m"
         max-file: "2"
     environment:
-      # OpenAI API
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # DeepSeek (parsing + transcription)
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-}
+
+      # API token for the iOS Shortcut endpoint
+      - API_TOKEN=${API_TOKEN:-}
 
       # Telegram Bot
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
-      - TELEGRAM_WHITELIST=${TELEGRAM_WHITELIST}
+      - TELEGRAM_WHITELIST=${TELEGRAM_WHITELIST:-}
+      - TELEGRAM_ALLOW_ALL=${TELEGRAM_ALLOW_ALL:-}
 
       # Server Configuration
       - WEBSITE_URL=${WEBSITE_URL:-http://localhost:8000}

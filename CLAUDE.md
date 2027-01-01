@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Instagram Recipe to Hugo is a Python-based pipeline that downloads Instagram recipe videos, transcribes them using OpenAI Whisper, extracts structured recipe data using GPT-4o, and generates Hugo static site pages with a brutalist design aesthetic. The system uses a Telegram bot for automated recipe processing and a FastAPI server to host the Hugo site.
+Instagram Recipe to Hugo is a Python-based pipeline that downloads Instagram recipe videos, transcribes them with DeepSeek ASR, extracts structured recipe data with DeepSeek chat, and generates Hugo static site pages with a brutalist design aesthetic. The system accepts recipes via an authenticated REST endpoint (`POST /api/recipes`, used by an iOS Shortcut, see IOS_SHORTCUT.md) and an optional Telegram bot (deny-all unless whitelisted) and a FastAPI server to host the Hugo site.
 
 ## Core Architecture
 
@@ -12,7 +12,7 @@ Instagram Recipe to Hugo is a Python-based pipeline that downloads Instagram rec
 The recipe processing pipeline consists of 5 sequential steps:
 
 1. **Download** (instagram_downloader.py) → Downloads Instagram reel/post + metadata
-2. **Transcribe** (audio_extractor.py) → Extracts audio with ffmpeg + transcribes with Whisper API
+2. **Transcribe** (audio_extractor.py) → Extracts audio with ffmpeg + transcribes with DeepSeek ASR
 3. **Parse** (recipe_parser.py) → Extracts structured recipe data with GPT-4o
 4. **Enhance** (recipe_parser.py) → Adds substitutions, storage tips, pairings with GPT-4o
 5. **Generate** (hugo_generator.py) → Creates Hugo markdown with frontmatter
@@ -60,7 +60,7 @@ Instagram URL (via Telegram bot)
     ↓
 instagram_downloader.py (yt-dlp) → tmp/video.mp4 + tmp/metadata.json (kept permanently)
     ↓
-audio_extractor.py (ffmpeg + Whisper API) → transcript.txt
+audio_extractor.py (ffmpeg + DeepSeek ASR) → transcript.txt
     ↓
 recipe_parser.py (GPT-4o) → recipe_data dict
     ↓
@@ -75,7 +75,7 @@ Hugo rebuild (subprocess) → frontend/public/ (static site served by FastAPI)
 
 **Key Python Packages (see requirements.txt):**
 - `yt-dlp>=2024.0.0` - Instagram video downloader
-- `openai>=1.0.0` - Whisper API (transcription) and GPT-4o (recipe parsing)
+- `openai>=1.0.0` - OpenAI-compatible SDK used for the DeepSeek chat API (recipe parsing)
 - `ffmpeg-python>=0.2.0` - Audio extraction wrapper (requires system ffmpeg)
 - `fastapi>=0.104.0` + `uvicorn[standard]>=0.24.0` - Web server
 - `python-telegram-bot>=20.0` - Telegram bot integration (async API)
@@ -108,7 +108,7 @@ pip install -r requirements.txt
 
 # Configure environment variables
 cp .env.example .env
-# Edit .env and add your OPENAI_API_KEY and TELEGRAM_BOT_TOKEN
+# Edit .env and add your DEEPSEEK_API_KEY and TELEGRAM_BOT_TOKEN
 
 # Build Hugo site for first time
 cd frontend
@@ -185,7 +185,7 @@ python instagram_downloader.py https://www.instagram.com/reel/ABC123/
 **Test audio extraction/transcription:**
 ```bash
 python audio_extractor.py video.mp4
-# Extracts audio to video.mp3, then transcribes with Whisper API
+# Extracts audio to video.mp3, then transcribes with DeepSeek ASR
 # Audio file is deleted by default unless --keep-audio flag is used
 ```
 
@@ -315,7 +315,9 @@ When `WEBSITE_PASSWORD` is set, the server:
 ### Environment Variables
 
 Required in `.env`:
-- `OPENAI_API_KEY` - For Whisper API and GPT-4o
+- `DEEPSEEK_API_KEY` - Required. Used for parsing/enhancement (chat, `DEEPSEEK_MODEL` overrides `deepseek-flash`) and transcription (ASR; audio is converted to 16 kHz WAV and split into 100 s chunks: API limit is 120 s/8 MiB)
+- `API_TOKEN` - Bearer token for `POST /api/recipes` and `/api/rebuild` (endpoints disabled if neither this nor `WEBSITE_PASSWORD` is set)
+- `SECRET_KEY` - required in production when `WEBSITE_PASSWORD` is set
 - `TELEGRAM_BOT_TOKEN` - From @BotFather (optional but needed for bot)
 
 Optional:
@@ -339,12 +341,15 @@ Key settings in `frontend/hugo.toml`:
 ## File Structure Notes
 
 **Main Python modules:**
-- `server.py` - FastAPI server, serves Hugo site, runs Telegram bot
+- `server.py` - FastAPI server, serves Hugo site, `/api/recipes` endpoint, runs Telegram bot
+- `recipe_service.py` - single-worker job queue used by the API and the bot
+- `config.py` - LLM/transcription provider settings
+- `site_builder.py` - shared Hugo build helper
 - `telegram_bot.py` - Telegram bot integration with RecipeWorkflow
 - `recipe_workflow.py` - Orchestrates full pipeline
 - `instagram_downloader.py` - Uses yt-dlp to download Instagram content
-- `audio_extractor.py` - Uses ffmpeg + OpenAI Whisper API
-- `recipe_parser.py` - GPT-4o prompts for parsing and enhancement
+- `audio_extractor.py` - Uses ffmpeg + DeepSeek ASR
+- `recipe_parser.py` - DeepSeek prompts for parsing and enhancement
 - `hugo_generator.py` - Generates Hugo markdown with YAML frontmatter
 
 **Hugo site:**
@@ -502,12 +507,11 @@ Check that:
 2. The workflow is using `output_dir="./tmp"` when calling `process_recipe()`
 3. Videos should never be deleted - they are kept permanently in `tmp/`
 
-### OpenAI API rate limits
+### DeepSeek API limits
 If you're processing many recipes:
-- Whisper API has rate limits based on your OpenAI tier
-- GPT-4o has separate rate limits (requests per minute and tokens per minute)
-- The recipe_parser.py uses tenacity with exponential backoff for automatic retries
-- Check rate limits at https://platform.openai.com/account/rate-limits
+- ASR allows at most 50 concurrent requests per account (429 on excess) and the app retries 429/503/504
+- recipe_parser.py uses tenacity with exponential backoff for chat API retries
+- Recipes are processed one at a time, so limits are rarely a concern
 
 ### yt-dlp Instagram download failures
 Instagram occasionally blocks yt-dlp. If downloads fail:
@@ -554,10 +558,9 @@ The images are downloaded from Instagram posts and saved directly to `frontend/s
 
 ## Cost Considerations
 
-Per-recipe OpenAI API costs (approximate):
-- Whisper API: ~$0.01 per minute of audio
-- GPT-4o parsing: ~$0.02-0.05
-- GPT-4o enhancement: ~$0.02-0.05
-- **Total: ~$0.05-0.15 per recipe**
+Per-recipe DeepSeek API costs (approximate):
+- ASR: ~$0.12 per hour of audio (~$0.002 per minute-long reel)
+- Chat (parsing + enhancement): well under $0.01
+- **Total: roughly a cent per recipe**
 
-Monitor usage at https://platform.openai.com/usage
+Monitor usage at https://platform.deepseek.com/usage

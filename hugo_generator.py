@@ -1,10 +1,18 @@
 """
 Generate Hugo-formatted markdown files for recipes.
+
+All recipe text comes from an LLM / Instagram and is treated as untrusted: values are
+JSON-quoted in the YAML frontmatter and HTML/markdown-escaped in the body, because the
+site renders markdown with unsafe HTML enabled.
 """
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Optional
+import html
+import ipaddress
+import json
 import re
+import socket
 import requests
 from urllib.parse import urlparse
 import logging
@@ -13,6 +21,42 @@ from io import BytesIO
 
 # Configure logging
 logger = logging.getLogger(__name__)
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+Image.MAX_IMAGE_PIXELS = 50_000_000  # guard against decompression bombs
+
+
+def yaml_str(value: Any) -> str:
+    """Render a value as a YAML-safe double-quoted scalar (JSON strings are valid YAML)."""
+    return json.dumps(" ".join(str(value if value is not None else "").split()), ensure_ascii=False)
+
+
+def md_text(value: Any) -> str:
+    """Escape untrusted text for a single markdown line (HTML, links, newlines)."""
+    text = " ".join(str(value if value is not None else "").split())
+    text = html.escape(text, quote=False)
+    return text.replace("[", "\\[").replace("]", "\\]")
+
+
+def slugify(name: str) -> str:
+    """Lowercase, hyphen-separated slug."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return slug or "recipe"
+
+
+def _is_public_url(url: str) -> bool:
+    """True if the URL is http(s) and every resolved address is publicly routable."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        for info in socket.getaddrinfo(parsed.hostname, port, proto=socket.IPPROTO_TCP):
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                return False
+        return True
+    except (ValueError, OSError):
+        return False
 
 
 class HugoGenerator:
@@ -45,26 +89,21 @@ class HugoGenerator:
         Returns:
             Sanitized filename
         """
-        # Remove invalid filename characters
-        sanitized = re.sub(r'[<>:"/\\|?*]', '', title)
-        # Replace spaces with underscores
-        sanitized = sanitized.replace(' ', '_')
-        # Limit length
-        sanitized = sanitized[:100]
-        return sanitized
+        title = " ".join(str(title or "").split())
+        sanitized = re.sub(r'[^\w\- ]', '', title).replace(' ', '_')
+        sanitized = sanitized.strip('._-')[:100]
+        return sanitized or "Untitled_Recipe"
 
     def download_image(self, url: str, recipe_id: str, max_width: int = 800, quality: int = 85) -> Optional[str]:
         """
         Download image from URL, optimize it, and save to Hugo static/images directory.
 
-        Optimization includes:
-        - Resize to max_width while maintaining aspect ratio
-        - Convert to WebP format for better compression
-        - Compress at specified quality level
+        Only public http(s) hosts are fetched (no redirects), downloads are size-capped,
+        and the image is resized and re-encoded as WebP.
 
         Args:
             url: Image URL
-            recipe_id: Unique identifier for the recipe (used in filename)
+            recipe_id: Identifier used in the filename (sanitised here)
             max_width: Maximum width in pixels (default: 800)
             quality: WebP quality 1-100 (default: 85)
 
@@ -74,46 +113,47 @@ class HugoGenerator:
         if not url:
             return None
 
+        if not _is_public_url(url):
+            logger.warning("Refusing to download thumbnail from a non-public or invalid URL")
+            return None
+
         try:
             logger.info(f"Downloading image from {url[:50]}...")
-            response = requests.get(url, timeout=10)
-            response.raise_for_status()
+            with requests.get(url, timeout=10, stream=True, allow_redirects=False) as response:
+                response.raise_for_status()
+                content = BytesIO()
+                for chunk in response.iter_content(chunk_size=65536):
+                    content.write(chunk)
+                    if content.tell() > MAX_IMAGE_BYTES:
+                        raise ValueError("image exceeds size limit")
 
-            # Open image with Pillow
-            img = Image.open(BytesIO(response.content))
+            content.seek(0)
+            img = Image.open(content)
             original_size = img.size
 
-            # Convert RGBA to RGB if necessary (WebP supports RGBA but some images need conversion)
+            # Flatten transparency onto white, convert everything else to RGB
             if img.mode in ('RGBA', 'LA', 'P'):
-                # Create white background
+                img = img.convert('RGBA')
                 background = Image.new('RGB', img.size, (255, 255, 255))
-                if img.mode == 'P':
-                    img = img.convert('RGBA')
-                background.paste(img, mask=img.split()[-1] if img.mode in ('RGBA', 'LA') else None)
+                background.paste(img, mask=img.split()[-1])
                 img = background
             elif img.mode != 'RGB':
                 img = img.convert('RGB')
 
-            # Resize if image width exceeds max_width
             if img.width > max_width:
-                # Calculate new height to maintain aspect ratio
                 ratio = max_width / img.width
                 new_height = int(img.height * ratio)
                 img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
                 logger.info(f"  Resized from {original_size[0]}x{original_size[1]} to {max_width}x{new_height}")
 
-            # Create WebP filename
-            image_filename = f"{recipe_id}.webp"
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(recipe_id)) or "unknown"
+            image_filename = f"{safe_id}.webp"
             image_path = self.images_path / image_filename
-
-            # Save as WebP with compression
             img.save(image_path, 'WebP', quality=quality, method=6)
 
-            # Get file size for logging
             file_size_kb = image_path.stat().st_size / 1024
-            logger.info(f"✓ Image optimized and saved: {image_filename} ({file_size_kb:.1f} KB)")
+            logger.info(f"Image optimized and saved: {image_filename} ({file_size_kb:.1f} KB)")
 
-            # Return relative path for Hugo (from static folder)
             return f"/images/{image_filename}"
 
         except Exception as e:
@@ -130,14 +170,17 @@ class HugoGenerator:
         Returns:
             Formatted markdown string
         """
-        if not ingredients:
+        if not ingredients or not isinstance(ingredients, list):
             return "- No ingredients listed"
 
         lines = []
         for ing in ingredients:
-            item = ing.get('item', 'Unknown')
-            quantity = ing.get('quantity', '')
-            notes = ing.get('notes', '')
+            if not isinstance(ing, dict):
+                lines.append(f"- {md_text(ing)}")
+                continue
+            item = md_text(ing.get('item', 'Unknown'))
+            quantity = md_text(ing.get('quantity', ''))
+            notes = md_text(ing.get('notes', ''))
 
             line = f"- {quantity} {item}".strip()
             if notes:
@@ -156,18 +199,27 @@ class HugoGenerator:
         Returns:
             Formatted markdown string
         """
-        if not instructions:
+        if not instructions or not isinstance(instructions, list):
             return "1. No instructions provided"
 
         lines = []
         for inst in instructions:
-            step = inst.get('step', len(lines) + 1)
-            instruction = inst.get('instruction', 'No instruction')
-            lines.append(f"{step}. {instruction}")
+            if isinstance(inst, dict):
+                instruction = inst.get('instruction', 'No instruction')
+            else:
+                instruction = inst
+            # Numbering is regenerated so LLM-provided step values can't break the list
+            lines.append(f"{len(lines) + 1}. {md_text(instruction)}")
 
         return '\n'.join(lines)
 
-    def generate_frontmatter(self, recipe_data: Dict[str, Any], metadata: Dict[str, Any], image_path: Optional[str] = None) -> str:
+    def generate_frontmatter(
+        self,
+        recipe_data: Dict[str, Any],
+        metadata: Dict[str, Any],
+        image_path: Optional[str] = None,
+        slug: Optional[str] = None
+    ) -> str:
         """
         Generate YAML frontmatter for Hugo.
 
@@ -175,57 +227,47 @@ class HugoGenerator:
             recipe_data: Parsed recipe data
             metadata: Instagram video metadata
             image_path: Optional path to recipe image
+            slug: Optional explicit URL slug
 
         Returns:
             YAML frontmatter string
         """
-        tags = recipe_data.get('tags', [])
-        if not isinstance(tags, list):
-            tags = []
+        raw_tags = recipe_data.get('tags', [])
+        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        for default_tag in ('recipe', 'instagram'):
+            if default_tag not in tags:
+                tags.append(default_tag)
 
-        # Add default tags
-        tags.append('recipe')
-        tags.append('instagram')
-
-        difficulty = recipe_data.get('difficulty', 'Unknown')
-        servings = recipe_data.get('servings', 'Unknown')
-
-        # Create a short summary (first 150 chars of description)
-        description = recipe_data.get('description', '')
-        if not description:
-            description = metadata.get('description', '')
+        description = str(recipe_data.get('description') or metadata.get('description') or '')
         summary = description[:150] + '...' if len(description) > 150 else description
 
-        # Format tags for Hugo
-        tags_formatted = '\n  - '.join(tags)
-
-        frontmatter = f"""---
-title: "{recipe_data.get('title', 'Untitled Recipe')}"
-date: {datetime.now().strftime('%Y-%m-%d')}
-tags:
-  - {tags_formatted}
-difficulty: {difficulty}
-servings: {servings}
-source: Instagram
-source_url: {metadata.get('url', '')}
-author: {metadata.get('uploader', 'Unknown')}
-description: "{summary}" """
-
-        # Add image path if available
-        if image_path:
-            frontmatter += f"\nimage: {image_path}"
-
-        # Add time information
         time_info = recipe_data.get('time', {})
-        if time_info.get('total'):
-            frontmatter += f"\ntotal_time: {time_info.get('total')}"
-        if time_info.get('prep'):
-            frontmatter += f"\nprep_time: {time_info.get('prep')}"
-        if time_info.get('cook'):
-            frontmatter += f"\ncook_time: {time_info.get('cook')}"
+        if not isinstance(time_info, dict):
+            time_info = {}
 
-        frontmatter += "\n---\n\n"
-        return frontmatter
+        lines = [
+            "---",
+            f"title: {yaml_str(recipe_data.get('title', 'Untitled Recipe'))}",
+            f"date: {datetime.now().strftime('%Y-%m-%d')}",
+        ]
+        if slug:
+            lines.append(f"slug: {yaml_str(slug)}")
+        lines += [
+            f"tags: [{', '.join(yaml_str(t) for t in tags)}]",
+            f"difficulty: {yaml_str(recipe_data.get('difficulty', 'Unknown'))}",
+            f"servings: {yaml_str(recipe_data.get('servings', 'Unknown'))}",
+            "source: Instagram",
+            f"source_url: {yaml_str(metadata.get('url', ''))}",
+            f"author: {yaml_str(metadata.get('uploader') or 'Unknown')}",
+            f"description: {yaml_str(summary)}",
+        ]
+        if image_path:
+            lines.append(f"image: {yaml_str(image_path)}")
+        for key, field in (('total_time', 'total'), ('prep_time', 'prep'), ('cook_time', 'cook')):
+            if time_info.get(field):
+                lines.append(f"{key}: {yaml_str(time_info[field])}")
+
+        return "\n".join(lines) + "\n---\n\n"
 
     def generate_recipe_note(
         self,
@@ -233,7 +275,8 @@ description: "{summary}" """
         video_metadata: Dict[str, Any],
         transcript: Optional[str] = None,
         include_enhancements: bool = True,
-        image_path: Optional[str] = None
+        image_path: Optional[str] = None,
+        slug: Optional[str] = None
     ) -> str:
         """
         Generate complete Hugo recipe markdown.
@@ -244,109 +287,101 @@ description: "{summary}" """
             transcript: Optional video transcript
             include_enhancements: Whether to include enhancement sections
             image_path: Optional path to recipe image
+            slug: Optional explicit URL slug
 
         Returns:
             Complete markdown note content
         """
-        # Start with frontmatter
-        content = self.generate_frontmatter(recipe_data, video_metadata, image_path)
+        content = self.generate_frontmatter(recipe_data, video_metadata, image_path, slug)
 
-        # Title and description (image is already in frontmatter for hero section)
-        content += f"# {recipe_data.get('title', 'Untitled Recipe')}\n\n"
+        content += f"# {md_text(recipe_data.get('title', 'Untitled Recipe'))}\n\n"
 
         description = recipe_data.get('description', video_metadata.get('description', ''))
         if description:
-            content += f"_{description}_\n\n"
+            content += f"_{md_text(description)}_\n\n"
 
-        # Metadata section
-        content += "## 📊 Info\n\n"
         time_info = recipe_data.get('time', {})
-        content += f"- **Prep Time:** {time_info.get('prep', 'Unknown')}\n"
-        content += f"- **Cook Time:** {time_info.get('cook', 'Unknown')}\n"
-        content += f"- **Total Time:** {time_info.get('total', 'Unknown')}\n"
-        content += f"- **Servings:** {recipe_data.get('servings', 'Unknown')}\n"
-        content += f"- **Difficulty:** {recipe_data.get('difficulty', 'Unknown')}\n\n"
+        if not isinstance(time_info, dict):
+            time_info = {}
 
-        # Ingredients
+        content += "## 📊 Info\n\n"
+        content += f"- **Prep Time:** {md_text(time_info.get('prep', 'Unknown'))}\n"
+        content += f"- **Cook Time:** {md_text(time_info.get('cook', 'Unknown'))}\n"
+        content += f"- **Total Time:** {md_text(time_info.get('total', 'Unknown'))}\n"
+        content += f"- **Servings:** {md_text(recipe_data.get('servings', 'Unknown'))}\n"
+        content += f"- **Difficulty:** {md_text(recipe_data.get('difficulty', 'Unknown'))}\n\n"
+
         content += "## 🛒 Ingredients\n\n"
         content += self.format_ingredients(recipe_data.get('ingredients', []))
         content += "\n\n"
 
-        # Instructions
         content += "## 👨‍🍳 Instructions\n\n"
         content += self.format_instructions(recipe_data.get('instructions', []))
         content += "\n\n"
 
-        # Tips
         tips = recipe_data.get('tips', [])
-        if tips:
+        if tips and isinstance(tips, list):
             content += "## 💡 Tips\n\n"
             for tip in tips:
-                content += f"- {tip}\n"
+                content += f"- {md_text(tip)}\n"
             content += "\n"
 
-        # Enhancements
-        if include_enhancements and 'enhancements' in recipe_data:
-            enhancements = recipe_data['enhancements']
-
-            # Substitutions
+        enhancements = recipe_data.get('enhancements')
+        if include_enhancements and isinstance(enhancements, dict):
             substitutions = enhancements.get('substitutions', [])
-            if substitutions:
-                content += "## 🔄 Substitutions\n\n"
+            if substitutions and isinstance(substitutions, list):
+                section = ""
                 for sub in substitutions:
-                    ingredient = sub.get('ingredient', 'Unknown')
+                    if not isinstance(sub, dict):
+                        continue
                     alternatives = sub.get('alternatives', [])
-                    if alternatives:
-                        alt_list = ', '.join(alternatives)
-                        content += f"- **{ingredient}:** {alt_list}\n"
-                content += "\n"
+                    if alternatives and isinstance(alternatives, list):
+                        alt_list = ', '.join(md_text(a) for a in alternatives)
+                        section += f"- **{md_text(sub.get('ingredient', 'Unknown'))}:** {alt_list}\n"
+                if section:
+                    content += f"## 🔄 Substitutions\n\n{section}\n"
 
-            # Storage
             storage = enhancements.get('storage')
             if storage:
-                content += "## 🥫 Storage\n\n"
-                content += f"{storage}\n\n"
+                content += f"## 🥫 Storage\n\n{md_text(storage)}\n\n"
 
-            # Pairings
             pairings = enhancements.get('pairings', [])
-            if pairings:
+            if pairings and isinstance(pairings, list):
                 content += "## 🍽️ Pairings\n\n"
                 for pairing in pairings:
-                    content += f"- {pairing}\n"
+                    content += f"- {md_text(pairing)}\n"
                 content += "\n"
 
-            # Nutritional highlights
             nutritional_highlights = enhancements.get('nutritional_highlights')
             if nutritional_highlights:
-                content += "## 🥗 Nutritional Highlights\n\n"
-                content += f"{nutritional_highlights}\n\n"
+                content += f"## 🥗 Nutritional Highlights\n\n{md_text(nutritional_highlights)}\n\n"
 
-        # Source section
         content += "## 📱 Source\n\n"
-        content += f"- **Platform:** Instagram\n"
-        content += f"- **Author:** {video_metadata.get('uploader', 'Unknown')}\n"
-        content += f"- **URL:** {video_metadata.get('url', '')}\n"
+        content += "- **Platform:** Instagram\n"
+        content += f"- **Author:** {md_text(video_metadata.get('uploader') or 'Unknown')}\n"
+        content += f"- **URL:** {md_text(video_metadata.get('url', ''))}\n"
         content += f"- **Downloaded:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
 
-        if video_metadata.get('like_count'):
-            content += f"- **Likes:** {video_metadata.get('like_count', 0):,}\n"
-        if video_metadata.get('comment_count'):
-            content += f"- **Comments:** {video_metadata.get('comment_count', 0):,}\n"
+        for label, key in (('Likes', 'like_count'), ('Comments', 'comment_count')):
+            value = video_metadata.get(key)
+            if isinstance(value, int) and value:
+                content += f"- **{label}:** {value:,}\n"
 
         content += "\n"
 
-        # Transcript (in collapsible section)
         if transcript:
+            # Use a fence longer than any backtick run in the transcript so it can't be closed early
+            longest_run = max((len(m) for m in re.findall(r"`+", transcript)), default=0)
+            fence = "`" * max(3, longest_run + 1)
             content += "## 📝 Video Transcript\n\n"
-            content += "```\n"
-            content += transcript
-            content += "\n```\n\n"
+            content += f"{fence}text\n{html.escape(transcript, quote=False)}\n{fence}\n\n"
 
-        # Tags section
         tags = recipe_data.get('tags', [])
-        if tags:
+        if tags and isinstance(tags, list):
             content += "---\n\n"
-            content += "**Tags:** " + " ".join([f"#{tag}" for tag in tags]) + "\n"
+            content += "**Tags:** " + " ".join(
+                "#" + re.sub(r"[^\w-]", "", str(tag)) for tag in tags
+            ) + "\n"
 
         return content
 
@@ -371,43 +406,47 @@ description: "{summary}" """
             download_thumbnail: Whether to download the recipe thumbnail image
 
         Returns:
-            Path to the saved file
+            Path to the saved file. The page's URL slug is the file stem, slugified
+            (see slug_for_path).
         """
-        # Download thumbnail image if available
         image_path = None
         thumbnail_url = video_metadata.get('thumbnail')
         if download_thumbnail and thumbnail_url:
             recipe_id = video_metadata.get('id', 'unknown')
             image_path = self.download_image(thumbnail_url, recipe_id)
 
-        # Generate content
-        content = self.generate_recipe_note(
-            recipe_data,
-            video_metadata,
-            transcript,
-            include_enhancements,
-            image_path
-        )
-
-        # Generate filename
         if filename is None:
-            title = recipe_data.get('title', 'Untitled_Recipe')
-            filename = self.sanitize_filename(title)
+            filename = self.sanitize_filename(recipe_data.get('title', 'Untitled_Recipe'))
+        else:
+            filename = self.sanitize_filename(filename)
 
-        filepath = self.content_path / f"{filename}.md"
-
-        # Handle duplicate filenames
-        counter = 1
-        while filepath.exists():
-            filepath = self.content_path / f"{filename}_{counter}.md"
-            counter += 1
-
-        # Save file
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(content)
+        # Create exclusively so concurrent saves can never overwrite each other
+        counter = 0
+        while True:
+            stem = filename if counter == 0 else f"{filename}_{counter}"
+            filepath = self.content_path / f"{stem}.md"
+            content = self.generate_recipe_note(
+                recipe_data,
+                video_metadata,
+                transcript,
+                include_enhancements,
+                image_path,
+                slug=self.slug_for_path(filepath)
+            )
+            try:
+                with open(filepath, 'x', encoding='utf-8') as f:
+                    f.write(content)
+                break
+            except FileExistsError:
+                counter += 1
 
         logger.info(f"Recipe saved to: {filepath}")
         return str(filepath)
+
+    @staticmethod
+    def slug_for_path(filepath: Path) -> str:
+        """URL slug used for a recipe file (stored explicitly in its frontmatter)."""
+        return slugify(Path(filepath).stem)
 
 
 def main():

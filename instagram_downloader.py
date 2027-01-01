@@ -4,6 +4,20 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any
+from urllib.parse import urlparse
+
+INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
+
+# /p/ID, /reel/ID, /reels/ID, /tv/ID, /<user>/reel/ID, /share/ID, /share/reel/ID ...
+INSTAGRAM_PATH_PATTERN = re.compile(
+    r"/(?:share/(?:(?:p|reels?|tv)/)?[A-Za-z0-9_-]+"
+    r"|(?:[A-Za-z0-9_.]+/)?(?:p|reels?|tv)/[A-Za-z0-9_-]+)/?"
+)
+
+# Candidate URLs inside free text; validated afterwards by normalize_instagram_url
+INSTAGRAM_URL_IN_TEXT = re.compile(
+    r"(?:https?://)?(?:www\.)?instagram\.com/[^\s<>]+", re.IGNORECASE
+)
 
 
 class InstagramDownloader:
@@ -30,57 +44,50 @@ class InstagramDownloader:
         return f"{prefix}_{timestamp}.{extension}"
 
     @staticmethod
-    def is_valid_instagram_url(post_url: str) -> tuple[bool, str]:
+    def normalize_instagram_url(post_url: str) -> Optional[str]:
+        """
+        Validate an Instagram post/reel/share URL and return its canonical form.
+
+        Only https instagram.com URLs are accepted; query strings, fragments and
+        userinfo are dropped. Returns None if the URL is not acceptable.
+        """
+        if not post_url:
+            return None
+        try:
+            parsed = urlparse(post_url.strip())
+        except ValueError:
+            return None
+
+        if parsed.scheme != "https" or parsed.hostname not in INSTAGRAM_HOSTS:
+            return None
+        if parsed.port not in (None, 443) or parsed.username or parsed.password:
+            return None
+
+        match = INSTAGRAM_PATH_PATTERN.fullmatch(parsed.path)
+        if not match:
+            return None
+        return f"https://www.instagram.com{match.group(0).rstrip('/')}/"
+
+    @classmethod
+    def extract_instagram_url(cls, text: str) -> Optional[str]:
+        """Find the first valid Instagram URL in free text (e.g. a shared message)."""
+        for candidate in INSTAGRAM_URL_IN_TEXT.findall(text or ""):
+            candidate = candidate.rstrip(".,;:!?)]}>\"'")
+            if not candidate.lower().startswith("http"):
+                candidate = "https://" + candidate
+            normalized = cls.normalize_instagram_url(candidate)
+            if normalized:
+                return normalized
+        return None
+
+    @classmethod
+    def is_valid_instagram_url(cls, post_url: str) -> tuple[bool, str]:
         """Validate Instagram URL format."""
         if not post_url:
             return False, "Instagram URL was not provided"
-
-        if "instagram.com/" not in post_url:
-            return False, "Invalid URL does not contain Instagram domain"
-
-        if not post_url.startswith("https://"):
-            return False, 'Invalid URL it should start with "https://www.instagram.com..."'
-
-        post_regex = r"^https://(?:www\.)?instagram\.com/p/([a-zA-Z0-9_-]+)/?"
-        reel_regex = r"^https://(?:www\.)?instagram\.com/reels?/([a-zA-Z0-9_-]+)/?"
-        share_regex = r"^https://(?:www\.)?instagram\.com/share/([a-zA-Z0-9_-]+)/?"
-
-        if not (re.match(post_regex, post_url) or
-                re.match(reel_regex, post_url) or
-                re.match(share_regex, post_url)):
-            return False, "URL does not match Instagram post, reel, or share format"
-
+        if cls.normalize_instagram_url(post_url) is None:
+            return False, "URL must be an https://www.instagram.com post, reel, or share link"
         return True, ""
-
-    def get_post_id_from_url(self, post_url: str) -> str:
-        """Extract post/reel ID from Instagram URL."""
-        share_regex = r"^https://(?:www\.)?instagram\.com/share/([a-zA-Z0-9_-]+)/?"
-        post_regex = r"^https://(?:www\.)?instagram\.com/p/([a-zA-Z0-9_-]+)/?"
-        reel_regex = r"^https://(?:www\.)?instagram\.com/reels?/([a-zA-Z0-9_-]+)/?"
-
-        # Handle share URLs by following redirect
-        if re.match(share_regex, post_url):
-            print("Detected Share URL")
-            return self.fetch_reel_id_from_share_url(post_url)
-
-        # Match post ID
-        post_match = re.match(post_regex, post_url)
-        if post_match:
-            print("Matched Post ID")
-            return post_match.group(1)
-
-        # Match reel ID
-        reel_match = re.match(reel_regex, post_url)
-        if reel_match:
-            print("Matched Reel ID")
-            return reel_match.group(1)
-
-        raise ValueError("Unable to extract ID from URL")
-
-    def fetch_reel_id_from_share_url(self, share_url: str) -> str:
-        """Fetch and extract reel ID from a share URL by using yt-dlp."""
-        # yt-dlp can handle share URLs directly, so just return the URL
-        return share_url
 
     def fetch_video_metadata(self, post_url: str) -> Dict[str, Any]:
         """Fetch video metadata from Instagram using yt-dlp."""
@@ -89,7 +96,7 @@ class InstagramDownloader:
 
             # Use yt-dlp to extract metadata
             result = subprocess.run(
-                ['yt-dlp', '--dump-json', '--no-download', post_url],
+                ['yt-dlp', '--dump-json', '--no-download', '--no-playlist', '--', post_url],
                 capture_output=True,
                 text=True,
                 check=True
@@ -98,8 +105,9 @@ class InstagramDownloader:
             metadata_json = json.loads(result.stdout)
 
             # Extract relevant information
+            raw_id = re.sub(r"[^A-Za-z0-9_-]", "", str(metadata_json.get("id", "")))
             metadata = {
-                "id": metadata_json.get("id", "unknown"),
+                "id": raw_id or "unknown",
                 "title": metadata_json.get("title", ""),
                 "description": metadata_json.get("description", ""),
                 "uploader": metadata_json.get("uploader", ""),
@@ -140,6 +148,7 @@ class InstagramDownloader:
                     '--output', str(output_path),
                     '--format', 'best',
                     '--no-playlist',
+                    '--',
                     post_url
                 ],
                 capture_output=True,
@@ -167,10 +176,11 @@ class InstagramDownloader:
         Returns:
             Dictionary containing metadata and file paths
         """
-        # Validate URL
-        is_valid, error_msg = self.is_valid_instagram_url(post_url)
-        if not is_valid:
-            raise ValueError(error_msg)
+        # Validate and canonicalise URL
+        normalized_url = self.normalize_instagram_url(post_url)
+        if normalized_url is None:
+            raise ValueError(self.is_valid_instagram_url(post_url)[1])
+        post_url = normalized_url
 
         # Create output directory if it doesn't exist
         output_path = Path(output_dir)

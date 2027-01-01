@@ -1,12 +1,14 @@
 """
-Extract audio from video files and transcribe using OpenAI Whisper API.
+Extract audio from video files and transcribe using the DeepSeek ASR API.
 """
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional
 import os
-import openai
+import requests
 from dotenv import load_dotenv
+from config import get_settings
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 import logging
 
@@ -16,25 +18,23 @@ load_dotenv()
 # Configure logging
 logger = logging.getLogger(__name__)
 
+# DeepSeek ASR accepts at most 120 s / 8 MiB per request, so audio is split into chunks
+DEEPSEEK_CHUNK_SECONDS = 100
+
+
+class RetryableASRError(Exception):
+    """DeepSeek ASR returned a transient error (429/503/504)."""
+
 
 class AudioExtractor:
     """Extract and transcribe audio from video files."""
 
-    def __init__(self, openai_api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None):
         """
-        Initialize the AudioExtractor.
-
         Args:
-            openai_api_key: OpenAI API key. If None, will try to get from environment.
+            api_key: DeepSeek API key. If None, DEEPSEEK_API_KEY is used.
         """
-        self.api_key = openai_api_key or os.getenv("OPENAI_API_KEY")
-        if not self.api_key:
-            raise ValueError(
-                "OpenAI API key not provided. "
-                "Set OPENAI_API_KEY environment variable or pass it to the constructor."
-            )
-
-        openai.api_key = self.api_key
+        self.settings = get_settings(api_key)
 
     def extract_audio(self, video_path: str, output_path: Optional[str] = None) -> str:
         """
@@ -91,61 +91,94 @@ class AudioExtractor:
                 "  Windows: Download from https://ffmpeg.org/"
             )
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=4, max=10),
-        retry=retry_if_exception_type((openai.APIError, openai.APIConnectionError, openai.RateLimitError)),
-        before_sleep=lambda retry_state: logger.warning(f"Whisper API call failed, retrying... (attempt {retry_state.attempt_number})")
-    )
-    def transcribe_audio(self, audio_path: str, language: str = "en") -> dict:
+    def transcribe_audio(self, audio_path: str, language: Optional[str] = None) -> dict:
         """
-        Transcribe audio using OpenAI Whisper API.
+        Transcribe audio with DeepSeek ASR. The language is auto-detected
+        (the `language` argument is accepted for compatibility and ignored).
 
         Args:
             audio_path: Path to the audio file
-            language: Language code (default: "en" for English)
 
         Returns:
             Dictionary with transcription text and metadata
         """
         audio_path = Path(audio_path)
-
         if not audio_path.exists():
             raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
-        logger.info(f"Transcribing audio using OpenAI Whisper API...")
+        logger.info("Transcribing audio using DeepSeek ASR...")
+        return self._transcribe_deepseek(audio_path)
 
-        try:
-            with open(audio_path, 'rb') as audio_file:
-                transcript = openai.audio.transcriptions.create(
-                    model="whisper-1",
-                    file=audio_file,
-                    language=language,
-                    response_format="verbose_json"
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=4, max=10),
+        retry=retry_if_exception_type((RetryableASRError, requests.ConnectionError, requests.Timeout)),
+        before_sleep=lambda retry_state: logger.warning(f"DeepSeek ASR call failed, retrying... (attempt {retry_state.attempt_number})"),
+        reraise=True
+    )
+    def _asr_request(self, wav_path: Path) -> dict:
+        """POST one audio chunk to the DeepSeek ASR endpoint."""
+        with open(wav_path, 'rb') as f:
+            response = requests.post(
+                self.settings.asr_url,
+                headers={"Authorization": f"Bearer {self.settings.api_key}"},
+                files={"file": (wav_path.name, f, "audio/wav")},
+                timeout=(10, 300),
+            )
+        if response.status_code in (429, 503, 504):
+            raise RetryableASRError(f"ASR busy/timeout (HTTP {response.status_code})")
+        if not response.ok:
+            raise RuntimeError(f"DeepSeek ASR failed (HTTP {response.status_code}): {response.text[:200]}")
+        return response.json()
+
+    def _transcribe_deepseek(self, audio_path: Path) -> dict:
+        """
+        Transcribe with DeepSeek ASR: convert to 16 kHz mono 16-bit WAV, split into
+        chunks under the 120 s limit, transcribe each and join the text.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                subprocess.run(
+                    [
+                        'ffmpeg', '-i', str(audio_path),
+                        '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
+                        '-f', 'segment', '-segment_time', str(DEEPSEEK_CHUNK_SECONDS),
+                        '-reset_timestamps', '1', '-y',
+                        str(Path(tmp) / 'chunk_%03d.wav'),
+                    ],
+                    capture_output=True, text=True, check=True
                 )
+            except subprocess.CalledProcessError as e:
+                raise RuntimeError(f"Failed to convert audio for transcription: {e.stderr[-300:]}")
 
-            # Validate transcript response
-            if not hasattr(transcript, 'text') or not transcript.text:
-                raise RuntimeError("Whisper API returned empty or invalid transcription")
+            chunks = sorted(Path(tmp).glob('chunk_*.wav'))
+            if not chunks:
+                raise RuntimeError("No audio found to transcribe")
 
-            result = {
-                "text": transcript.text,
-                "language": getattr(transcript, 'language', 'unknown'),
-                "duration": getattr(transcript, 'duration', 0),
-                "segments": getattr(transcript, 'segments', [])
-            }
+            texts, duration_ms = [], 0
+            for chunk in chunks:
+                data = self._asr_request(chunk)
+                if data.get("text"):
+                    texts.append(data["text"].strip())
+                duration_ms += data.get("duration_ms", 0)
 
-            logger.info(f"Transcription complete: {len(result['text'])} characters")
-            return result
+        text = " ".join(texts).strip()
+        if not text:
+            raise RuntimeError("Transcription API returned empty or invalid transcription")
 
-        except Exception as e:
-            raise RuntimeError(f"Failed to transcribe audio: {str(e)}")
+        logger.info(f"Transcription complete: {len(text)} characters from {len(chunks)} chunk(s)")
+        return {
+            "text": text,
+            "language": "unknown",  # DeepSeek ASR auto-detects and doesn't report it
+            "duration": duration_ms / 1000,
+            "segments": [],
+        }
 
     def extract_and_transcribe(
         self,
         video_path: str,
         audio_output_path: Optional[str] = None,
-        language: str = "en",
+        language: Optional[str] = None,
         keep_audio: bool = False
     ) -> dict:
         """

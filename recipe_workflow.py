@@ -4,7 +4,8 @@ Main workflow script to download Instagram reels and convert them to Hugo recipe
 """
 import argparse
 import sys
-from typing import Optional
+from pathlib import Path
+from typing import Callable, Optional
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
@@ -21,7 +22,7 @@ class RecipeWorkflow:
 
     def __init__(
         self,
-        openai_api_key: Optional[str] = None,
+        api_key: Optional[str] = None,
         hugo_site_path: str = "./frontend",
         keep_video: bool = True,
         keep_audio: bool = False
@@ -30,17 +31,17 @@ class RecipeWorkflow:
         Initialize the workflow.
 
         Args:
-            openai_api_key: OpenAI API key
+            api_key: DeepSeek API key (defaults to DEEPSEEK_API_KEY)
             hugo_site_path: Path to Hugo site root directory
             keep_video: Whether to keep downloaded video files
             keep_audio: Whether to keep extracted audio files
         """
         self.downloader = InstagramDownloader()
-        self.audio_extractor = AudioExtractor(openai_api_key)
+        self.audio_extractor = AudioExtractor(api_key)
 
         # Initialize recipe parser with archetype path relative to hugo_site_path
         archetype_path = f"{hugo_site_path}/archetypes/default.md"
-        self.recipe_parser = RecipeParser(openai_api_key, archetype_path=archetype_path)
+        self.recipe_parser = RecipeParser(api_key, archetype_path=archetype_path)
 
         self.hugo_generator = HugoGenerator(hugo_site_path)
         self.keep_video = keep_video
@@ -50,7 +51,8 @@ class RecipeWorkflow:
         self,
         instagram_url: str,
         enhance: bool = True,
-        output_dir: str = "./tmp"
+        output_dir: str = "./tmp",
+        progress: Optional[Callable[[str], None]] = None
     ) -> dict:
         """
         Process a recipe from Instagram URL to Hugo recipe page.
@@ -59,16 +61,25 @@ class RecipeWorkflow:
             instagram_url: Instagram reel/post URL
             enhance: Whether to enhance recipe with additional info
             output_dir: Directory to save video files (default: ./tmp)
+            progress: Optional callback receiving a short status message per step
 
         Returns:
             Dictionary with all processing results
         """
+        def report(message: str):
+            if progress:
+                try:
+                    progress(message)
+                except Exception:
+                    pass
+
         print("\n" + "="*60)
         print("RECIPE WORKFLOW STARTING")
         print("="*60)
 
         # Step 1: Download video
         print("\n[1/5] Downloading Instagram reel...")
+        report("Downloading reel")
         download_result = self.downloader.download_reel(instagram_url, output_dir)
 
         # Validate download result
@@ -87,6 +98,7 @@ class RecipeWorkflow:
 
         # Step 2: Extract and transcribe audio
         print("\n[2/5] Extracting and transcribing audio...")
+        report("Transcribing audio")
         try:
             transcript_result = self.audio_extractor.extract_and_transcribe(
                 video_path,
@@ -102,7 +114,8 @@ class RecipeWorkflow:
             transcript = ""
 
         # Step 3: Parse recipe
-        print("\n[3/5] Parsing recipe using OpenAI...")
+        print("\n[3/5] Parsing recipe using the LLM...")
+        report("Parsing recipe")
         recipe_data = self.recipe_parser.parse_recipe(
             video_transcript=transcript,
             video_description=video_metadata.get('description', ''),
@@ -113,6 +126,7 @@ class RecipeWorkflow:
         # Step 4: Enhance recipe (optional)
         if enhance:
             print("\n[4/5] Enhancing recipe with additional details...")
+            report("Enhancing recipe")
             try:
                 recipe_data = self.recipe_parser.enhance_recipe(recipe_data)
                 print("✓ Recipe enhanced")
@@ -123,6 +137,7 @@ class RecipeWorkflow:
 
         # Step 5: Generate Hugo recipe note
         print("\n[5/5] Generating Hugo recipe note...")
+        report("Generating recipe page")
         note_path = self.hugo_generator.save_recipe(
             recipe_data,
             video_metadata,
@@ -147,6 +162,7 @@ class RecipeWorkflow:
             'video_metadata': video_metadata,
             'video_path': video_path,
             'note_path': note_path,
+            'slug': HugoGenerator.slug_for_path(Path(note_path)),
             'transcript': transcript
         }
 
@@ -171,7 +187,7 @@ Examples:
   python recipe_workflow.py https://www.instagram.com/reel/ABC123/ --keep-audio
 
 Environment variables:
-  OPENAI_API_KEY    Your OpenAI API key (required)
+  DEEPSEEK_API_KEY  Your DeepSeek API key (required)
         """
     )
 
@@ -210,17 +226,11 @@ Environment variables:
         help='Keep extracted audio files (for debugging)'
     )
 
-    parser.add_argument(
-        '--api-key',
-        help='OpenAI API key (can also use OPENAI_API_KEY env var)'
-    )
-
     args = parser.parse_args()
 
     try:
         # Initialize workflow
         workflow = RecipeWorkflow(
-            openai_api_key=args.api_key,
             hugo_site_path=args.hugo_site,
             keep_video=not args.no_keep_video,
             keep_audio=args.keep_audio
@@ -237,8 +247,7 @@ Environment variables:
 
     except ValueError as e:
         print(f"\n❌ Configuration Error: {e}")
-        print("\nMake sure you have set your OPENAI_API_KEY:")
-        print("  export OPENAI_API_KEY='your-api-key-here'")
+        print("\nSet DEEPSEEK_API_KEY in .env")
         sys.exit(1)
 
     except Exception as e:

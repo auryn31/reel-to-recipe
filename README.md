@@ -6,8 +6,8 @@ A Python-based toolkit to download Instagram recipe videos, transcribe them, ext
 
 ### Complete Recipe Workflow
 - **Download** Instagram reels and video posts with metadata
-- **Transcribe** video audio using OpenAI Whisper API
-- **Parse** recipes using GPT-4o to extract ingredients, instructions, and more
+- **Transcribe** video audio using DeepSeek ASR
+- **Parse** recipes using DeepSeek to extract ingredients, instructions, and more
 - **Enhance** recipes with substitutions, storage tips, and pairing suggestions
 - **Generate** Hugo-ready recipe pages directly to your Hugo site
 
@@ -15,6 +15,10 @@ A Python-based toolkit to download Instagram recipe videos, transcribe them, ext
 Each component can be used independently:
 - `server.py` - FastAPI server with Telegram bot integration
 - `telegram_bot.py` - Standalone Telegram bot
+- `recipe_service.py` - Background job queue shared by the API and bot
+- `config.py` - LLM / transcription provider settings
+
+**Share from iPhone:** see [IOS_SHORTCUT.md](IOS_SHORTCUT.md) (`POST /api/recipes`).
 - `instagram_downloader.py` - Download videos and metadata
 - `audio_extractor.py` - Extract and transcribe audio
 - `recipe_parser.py` - Parse recipe information with AI
@@ -26,7 +30,7 @@ Each component can be used independently:
 
 - Python 3.7+
 - yt-dlp
-- OpenAI API key
+- DeepSeek API key (used for parsing and transcription)
 - ffmpeg (for audio extraction)
 - Hugo (for building the website)
 
@@ -71,12 +75,14 @@ Each component can be used independently:
 
    Then edit `.env` and add your keys:
    ```
-   OPENAI_API_KEY=your-actual-api-key-here
+   DEEPSEEK_API_KEY=your-actual-api-key-here
+   # for the iOS Shortcut / API (see IOS_SHORTCUT.md):
+   API_TOKEN=a-long-random-string
    TELEGRAM_BOT_TOKEN=your-telegram-bot-token-here  # Optional
    TELEGRAM_WHITELIST=your-telegram-user-id  # Optional, for restricting bot access
    ```
 
-   - Get OpenAI API key from: https://platform.openai.com/api-keys
+   - Get DeepSeek API key from: https://platform.deepseek.com/api_keys
    - Get Telegram bot token from: @BotFather on Telegram (optional)
    - Get your Telegram user ID from: @userinfobot on Telegram (optional)
 
@@ -115,7 +121,7 @@ The server will:
    - Recipe ingredients and instructions
    - A link to view the full recipe on your website
 
-**Security Note:** The whitelist feature ensures only authorized users can use your bot. This is important since the bot uses your OpenAI API credits.
+**Security Note:** The bot denies everyone when `TELEGRAM_WHITELIST` is empty (set `TELEGRAM_ALLOW_ALL=true` to override). This matters because every request spends API credits.
 
 **Add a recipe via API:**
 
@@ -284,10 +290,10 @@ RECIPE WORKFLOW STARTING
 [2/5] Extracting and transcribing audio...
 Extracting audio from ig-reel_20251020_105904.mp4...
 Audio extracted successfully: ig-reel_20251020_105904.mp3
-Transcribing audio using OpenAI Whisper API...
+Transcribing audio using DeepSeek ASR...
 ✓ Transcription complete: 487 characters
 
-[3/5] Parsing recipe using OpenAI...
+[3/5] Parsing recipe using the LLM...
 Parsing recipe using OpenAI GPT...
 ✓ Recipe parsed: Chocolate Chip Cookies
 
@@ -309,7 +315,7 @@ WORKFLOW COMPLETE!
 
 ## Troubleshooting
 
-### "OpenAI API key not provided"
+### "LLM API key not set"
 Make sure you've created a `.env` file with your API key:
 ```bash
 cp .env.example .env
@@ -318,7 +324,7 @@ cp .env.example .env
 
 Or set it as an environment variable:
 ```bash
-export OPENAI_API_KEY='your-api-key-here'
+export DEEPSEEK_API_KEY='your-api-key-here'
 ```
 
 ### "yt-dlp is not installed"
@@ -352,12 +358,11 @@ If you're downloading many videos:
 
 ## Cost Estimates
 
-OpenAI API usage (approximate costs per recipe):
-- **Whisper API** (transcription): ~$0.01 per minute of audio
-- **GPT-4o** (parsing): ~$0.02-0.05 per recipe
-- **GPT-4o** (enhancement): ~$0.02-0.05 per recipe
+DeepSeek API usage (approximate, per recipe):
+- **ASR** (transcription): ~$0.12 per hour of audio (a 1-minute reel is ~$0.002)
+- **Chat** (parsing + enhancement): well under $0.01 per recipe
 
-**Total:** ~$0.05-0.15 per recipe video
+**Total:** typically around a cent per recipe video
 
 ## Project Structure
 
@@ -509,7 +514,7 @@ See `hugo-site/README.md` for detailed deployment instructions.
 ## Dependencies
 
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) - Video downloader
-- [OpenAI API](https://platform.openai.com/) - Whisper & GPT models
+- [DeepSeek API](https://api-docs.deepseek.com/) - Chat and speech-to-text
 - [ffmpeg](https://ffmpeg.org/) - Audio extraction
 
 ## Contributing

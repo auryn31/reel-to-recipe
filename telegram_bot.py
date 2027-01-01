@@ -3,7 +3,7 @@
 Telegram bot for processing Instagram recipe URLs.
 """
 import os
-import re
+import asyncio
 import logging
 from pathlib import Path
 from typing import Optional
@@ -18,7 +18,8 @@ from telegram.ext import (
     filters
 )
 
-from recipe_workflow import RecipeWorkflow
+from instagram_downloader import InstagramDownloader
+from recipe_service import RecipeService, QueueFullError
 
 # Load environment variables
 load_dotenv()
@@ -59,66 +60,53 @@ logger = logging.getLogger(__name__)
 
 # Configuration
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 HUGO_SITE_PATH = os.getenv("HUGO_SITE_PATH", "./frontend")
 WEBSITE_URL = os.getenv("WEBSITE_URL", "http://localhost:8000")
 TELEGRAM_WHITELIST = os.getenv("TELEGRAM_WHITELIST", "")  # Comma-separated user IDs
 
-# Instagram URL pattern
-INSTAGRAM_URL_PATTERN = re.compile(
-    r'(?:https?://)?(?:www\.)?instagram\.com/(?:reel|p|share)/([A-Za-z0-9_-]+)',
-    re.IGNORECASE
-)
+POLL_INTERVAL_SECONDS = 3
+MAX_WAIT_SECONDS = 15 * 60
 
 
 class RecipeTelegramBot:
     """Telegram bot for recipe processing."""
 
-    def __init__(self, token: str, openai_api_key: str, hugo_site_path: str, website_url: str, whitelist: str = ""):
+    def __init__(self, token: str, service: RecipeService, whitelist: str = ""):
         """
         Initialize the Telegram bot.
 
         Args:
             token: Telegram bot token
-            openai_api_key: OpenAI API key
-            hugo_site_path: Path to Hugo site
-            website_url: Base URL for the website
-            whitelist: Comma-separated list of whitelisted user IDs
+            service: Shared recipe processing service
+            whitelist: Comma-separated list of whitelisted user IDs. An empty whitelist
+                denies everyone unless TELEGRAM_ALLOW_ALL=true is set.
         """
         self.token = token
-        self.website_url = website_url
-        self.workflow = RecipeWorkflow(
-            openai_api_key=openai_api_key,
-            hugo_site_path=hugo_site_path,
-            keep_video=True,
-            keep_audio=False
-        )
+        self.service = service
+        self.allow_all = os.getenv("TELEGRAM_ALLOW_ALL", "").lower() in ("1", "true", "yes")
 
-        # Parse whitelist
-        self.whitelist = set()
-        if whitelist:
-            try:
-                self.whitelist = set(int(uid.strip()) for uid in whitelist.split(',') if uid.strip())
-                logger.info(f"Whitelist enabled with {len(self.whitelist)} user(s)")
-            except ValueError:
-                logger.error("Invalid whitelist format. Should be comma-separated user IDs.")
-                self.whitelist = set()
+        try:
+            self.whitelist = {int(uid.strip()) for uid in whitelist.split(',') if uid.strip()}
+        except ValueError:
+            raise ValueError("Invalid TELEGRAM_WHITELIST. Use comma-separated numeric user IDs.")
+
+        if self.whitelist:
+            logger.info(f"Whitelist enabled with {len(self.whitelist)} user(s)")
+        elif self.allow_all:
+            logger.warning("No whitelist configured and TELEGRAM_ALLOW_ALL is set - bot is open to all users")
         else:
-            logger.info("No whitelist configured - bot is open to all users")
+            logger.warning("No TELEGRAM_WHITELIST configured - the bot will deny all users")
 
     def is_user_whitelisted(self, user_id: int) -> bool:
         """
-        Check if a user is whitelisted.
+        Check if a user may use the bot (fails closed when no whitelist is configured).
 
         Args:
             user_id: Telegram user ID
-
-        Returns:
-            True if user is whitelisted or whitelist is disabled
         """
-        if not self.whitelist:
-            return True
-        return user_id in self.whitelist
+        if self.whitelist:
+            return user_id in self.whitelist
+        return self.allow_all
 
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /start command."""
@@ -221,14 +209,7 @@ Use this User ID to configure the whitelist.
         Returns:
             Instagram URL if found, None otherwise
         """
-        match = INSTAGRAM_URL_PATTERN.search(text)
-        if match:
-            # Ensure the URL is properly formatted
-            url = match.group(0)
-            if not url.startswith('http'):
-                url = 'https://' + url
-            return url
-        return None
+        return InstagramDownloader.extract_instagram_url(text)
 
     async def process_recipe_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Process a message containing an Instagram URL."""
@@ -256,150 +237,46 @@ Use this User ID to configure the whitelist.
             )
             return
 
-        # Start processing
-        await update.message.reply_text(
-            f"🎬 Found Instagram URL!\n\n"
-            f"Starting recipe processing...\n"
-            f"This may take a minute or two."
-        )
-
         try:
-            # Step 1: Download
-            await update.message.reply_text("⬇️ [1/5] Downloading Instagram reel...")
-            download_result = self.workflow.downloader.download_reel(instagram_url, "./tmp")
+            job = self.service.submit(instagram_url)
+        except QueueFullError as e:
+            await update.message.reply_text(f"⏳ {e}")
+            return
 
-            # Validate download result
-            video_path = download_result.get('video_path')
-            video_metadata = download_result.get('metadata')
-            if not video_path or not video_metadata:
-                raise ValueError("Download failed: Missing video path or metadata")
+        status_message = await update.message.reply_text("🎬 Found Instagram URL! Processing...")
 
-            await update.message.reply_text("✓ Download complete!")
+        # Wait for the background job, showing progress without blocking the event loop
+        last_step = None
+        waited = 0
+        while job["status"] in ("queued", "running"):
+            if waited >= MAX_WAIT_SECONDS:
+                await update.message.reply_text("⌛ Still processing - check the website later.")
+                return
+            await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            waited += POLL_INTERVAL_SECONDS
+            job = self.service.get(job["id"]) or job
+            if job["step"] != last_step:
+                last_step = job["step"]
+                try:
+                    await status_message.edit_text(f"⚙️ {last_step}...")
+                except Exception:
+                    pass
 
-            # Step 2: Transcribe
-            await update.message.reply_text("🎙️ [2/5] Extracting and transcribing audio...")
-            try:
-                transcript_result = self.workflow.audio_extractor.extract_and_transcribe(
-                    video_path,
-                    keep_audio=False
-                )
-                transcript = transcript_result.get('text', '')
-                if not transcript:
-                    raise ValueError("Transcription returned empty text")
-                await update.message.reply_text(f"✓ Transcription complete! ({len(transcript)} characters)")
-            except Exception as e:
-                logger.warning(f"Failed to transcribe: {e}")
-                transcript = ""
-                await update.message.reply_text("⚠️ Transcription failed, continuing with description only...")
+        if job["status"] != "done":
+            await update.message.reply_text(f"❌ Error processing recipe: {job['error']}")
+            return
 
-            # Step 3: Parse
-            await update.message.reply_text("🤖 [3/5] Parsing recipe using AI...")
-            recipe_data = self.workflow.recipe_parser.parse_recipe(
-                video_transcript=transcript,
-                video_description=video_metadata.get('description', ''),
-                video_title=video_metadata.get('title', '')
-            )
-            recipe_title = recipe_data.get('title', 'Unknown Recipe')
-            await update.message.reply_text(f"✓ Recipe parsed: {recipe_title}")
-
-            # Step 4: Enhance
-            await update.message.reply_text("✨ [4/5] Enhancing recipe with additional details...")
-            try:
-                recipe_data = self.workflow.recipe_parser.enhance_recipe(recipe_data)
-                await update.message.reply_text("✓ Recipe enhanced!")
-            except Exception as e:
-                logger.warning(f"Failed to enhance: {e}")
-                await update.message.reply_text("⚠️ Enhancement failed, continuing...")
-
-            # Step 5: Generate
-            await update.message.reply_text("📝 [5/5] Generating recipe page...")
-            note_path = self.workflow.hugo_generator.save_recipe(
-                recipe_data,
-                video_metadata,
-                transcript=transcript if transcript else None,
-                include_enhancements=True
-            )
-            await update.message.reply_text("✓ Recipe page generated!")
-
-            # Build Hugo (in real implementation, trigger server rebuild)
-            await update.message.reply_text("🔨 Rebuilding website...")
-
-            # Trigger Hugo rebuild
-            import subprocess
-            try:
-                subprocess.run(
-                    ["hugo", "--gc", "--minify"],
-                    cwd=str(self.workflow.hugo_generator.hugo_site_path),
-                    capture_output=True,
-                    text=True,
-                    timeout=30
-                )
-                await update.message.reply_text("✓ Website rebuilt!")
-            except Exception as e:
-                logger.error(f"Hugo rebuild failed: {e}")
-                await update.message.reply_text("⚠️ Website rebuild failed, but recipe is saved")
-
-            # Send success message with recipe details
-            success_message = f"""
-✅ **Recipe processed successfully!**
-
-**{recipe_title}**
-
-"""
-
-            # Add ingredients summary
-            ingredients = recipe_data.get('ingredients', [])
-            if ingredients and len(ingredients) <= 5:
-                success_message += "**Ingredients:**\n"
-                for ing in ingredients:
-                    item = ing.get('item', 'Unknown')
-                    quantity = ing.get('quantity', '')
-                    success_message += f"• {quantity} {item}\n".strip() + "\n"
-                success_message += "\n"
-
-            # Add instructions summary
-            instructions = recipe_data.get('instructions', [])
-            if instructions and len(instructions) <= 5:
-                success_message += "**Instructions:**\n"
-                for inst in instructions[:5]:
-                    step = inst.get('step', '')
-                    instruction = inst.get('instruction', '')
-                    success_message += f"{step}. {instruction}\n"
-                if len(instructions) > 5:
-                    success_message += f"...and {len(instructions) - 5} more steps\n"
-                success_message += "\n"
-
-            # Add metadata
-            time_info = recipe_data.get('time', {})
-            if time_info.get('total'):
-                success_message += f"⏱️ Total time: {time_info.get('total')}\n"
-
-            servings = recipe_data.get('servings')
-            if servings:
-                success_message += f"🍽️ Servings: {servings}\n"
-
-            difficulty = recipe_data.get('difficulty')
-            if difficulty:
-                success_message += f"📊 Difficulty: {difficulty}\n"
-
-            # Create recipe URL from filename
-            recipe_path = Path(note_path)
-            recipe_slug = recipe_path.stem.lower().replace('_', '-')
-            recipe_url = f"{self.website_url}/recipes/{recipe_slug}/"
-
-            success_message += f"\n🔗 **View full recipe:**\n{recipe_url}"
-
-            await update.message.reply_text(success_message)
-
-            logger.info(f"Successfully processed recipe: {recipe_title}")
-
-        except Exception as e:
-            logger.error(f"Error processing recipe: {e}", exc_info=True)
-            await update.message.reply_text(
-                f"❌ **Error processing recipe:**\n\n"
-                f"{str(e)}\n\n"
-                f"Please try again or contact support if the issue persists."
-            )
+        recipe_data = job.get("recipe_data") or {}
+        message = f"✅ Recipe processed successfully!\n\n{job['title'] or 'Recipe'}\n"
+        time_info = recipe_data.get('time')
+        if isinstance(time_info, dict) and time_info.get('total'):
+            message += f"⏱️ Total time: {time_info['total']}\n"
+        if recipe_data.get('servings'):
+            message += f"🍽️ Servings: {recipe_data['servings']}\n"
+        if job.get("warning"):
+            message += f"⚠️ {job['warning']}\n"
+        message += f"\n🔗 {job['recipe_url']}"
+        await update.message.reply_text(message)
 
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle incoming messages."""
@@ -496,26 +373,23 @@ def main():
         print("\nGet a token from @BotFather on Telegram")
         return
 
-    if not OPENAI_API_KEY:
-        print("❌ Error: OPENAI_API_KEY not set in .env file")
-        print("\nPlease add your OpenAI API key to .env:")
-        print("  OPENAI_API_KEY=your-api-key-here")
+    try:
+        service = RecipeService(HUGO_SITE_PATH, WEBSITE_URL)
+        bot = RecipeTelegramBot(
+            token=TELEGRAM_BOT_TOKEN,
+            service=service,
+            whitelist=TELEGRAM_WHITELIST
+        )
+    except ValueError as e:
+        print(f"❌ Configuration error: {e}")
         return
-
-    bot = RecipeTelegramBot(
-        token=TELEGRAM_BOT_TOKEN,
-        openai_api_key=OPENAI_API_KEY,
-        hugo_site_path=HUGO_SITE_PATH,
-        website_url=WEBSITE_URL,
-        whitelist=TELEGRAM_WHITELIST
-    )
 
     print("\n" + "="*60)
     print("TELEGRAM RECIPE BOT")
     print("="*60)
     print(f"Hugo site:     {HUGO_SITE_PATH}")
     print(f"Website URL:   {WEBSITE_URL}")
-    print(f"Whitelist:     {'Enabled (' + str(len(bot.whitelist)) + ' users)' if bot.whitelist else 'Disabled (open to all)'}")
+    print(f"Whitelist:     {len(bot.whitelist)} user(s)" if bot.whitelist else "Whitelist:     none (denying all unless TELEGRAM_ALLOW_ALL=true)")
     print("Status:        Running...")
     print("="*60 + "\n")
     print("Bot is ready! Send Instagram URLs to start processing recipes.")
