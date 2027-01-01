@@ -24,8 +24,17 @@ rsync -avz --delete \
   --exclude 'frontend/static/images/' \
   ./ "$REMOTE:$REMOTE_DIR/"
 
-ssh "$REMOTE" "cd $REMOTE_DIR && \
-  if docker compose version >/dev/null 2>&1; then DC='docker compose'; else DC=docker-compose; fi && \
-  \$DC up -d --build && \
-  docker image prune -f >/dev/null && \
-  \$DC ps"
+# Run under bash explicitly: the server's login shell is zsh, which doesn't word-split variables.
+ssh "$REMOTE" "bash -s" <<EOF
+set -euo pipefail
+cd $REMOTE_DIR
+if docker compose version >/dev/null 2>&1; then
+  docker compose up -d --build
+  docker image prune -f >/dev/null
+  docker compose ps
+else
+  docker-compose up -d --build
+  docker image prune -f >/dev/null
+  docker-compose ps
+fi
+EOF
